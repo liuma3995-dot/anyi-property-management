@@ -646,6 +646,8 @@ namespace PropertyManagement.Server.Infrastructure.Repositories
             string where = " AND b.del_flag = 0";
             var parameters = new DynamicParameters();
 
+            AppendBillCandidateMode(ref where, query.CandidateMode);
+
             if (query.Status.HasValue)
             {
                 where += " AND b.status = @status";
@@ -733,6 +735,133 @@ namespace PropertyManagement.Server.Infrastructure.Repositories
             var items = connection.Query<BillListItemDto>(sql, parameters).ToList();
             return new PageResult<BillListItemDto> { PageIndex = pageIndex, PageSize = pageSize, Total = total, Items = items };
         }
+
+        /// <summary>
+        /// v2.3.0：服务端缴费对象聚合查询。
+        /// 收款登记与退款减免调整共用同一 PayerKey 口径，避免按姓名误合并、首 200/1000 条截断和本地分组差异。
+        /// </summary>
+        public PageResult<BillPayerOptionDto> QueryBillPayerOptions(IDbConnection connection, BillPayerQueryRequest query)
+        {
+            query = query ?? new BillPayerQueryRequest();
+            int pageIndex = query.PageIndex <= 0 ? 1 : query.PageIndex;
+            int pageSize = query.PageSize <= 0 ? 20 : query.PageSize;
+            int offset = (pageIndex - 1) * pageSize;
+
+            string keyword = (query.Keyword ?? string.Empty).Trim();
+            string modeWhere = string.Empty;
+            AppendBillCandidateMode(ref modeWhere, query.CandidateMode);
+            if (query.ArrearsOnly)
+            {
+                modeWhere += " AND b.amount > b.paid_amount AND b.status IN (0,1,2)";
+            }
+            if (query.ExcludeArchived)
+            {
+                modeWhere += " AND NOT EXISTS (SELECT 1 FROM t_bill_archive ar " +
+                             "WHERE ar.bill_id = b.id AND b.paid_amount >= b.amount)";
+            }
+
+            // SQL 主体单独定义，便于 COUNT 与分页查询完全复用同一候选集合和关键字条件。
+            string candidate = "WITH candidate AS (" +
+                " SELECT b.id AS BillId, b.property_id AS PropertyId, b.parking_id AS ParkingId, " +
+                "   o.id AS PayerOwnerId, COALESCE(NULLIF(TRIM(b.payer_name), ''), '') AS PayerName, " +
+                "   COALESCE(o.name, '') AS OwnerName, b.amount AS Amount, b.paid_amount AS PaidAmount, b.status AS Status, " +
+                "   COALESCE(bd.building_no, '') AS BuildingNo, COALESCE(u.unit_no, '') AS UnitNo, " +
+                "   COALESCE(p.room_no, '') AS RoomNo, COALESCE(ps.space_no, '') AS SpaceNo, " +
+                "   CASE WHEN o.id IS NOT NULL THEN 'payer:' || o.id " +
+                "        WHEN COALESCE(NULLIF(TRIM(b.payer_name), ''), '') <> '' THEN 'name:' || TRIM(b.payer_name) " +
+                "        WHEN b.parking_id IS NOT NULL THEN 'parking:' || b.parking_id " +
+                "        ELSE 'property:' || COALESCE(b.property_id, 0) END AS PayerKey " +
+                " FROM t_bill b " +
+                " JOIN t_charge_item ci ON ci.id = b.charge_item_id " +
+                " LEFT JOIN t_property p ON p.id = b.property_id " +
+                " LEFT JOIN t_unit u ON u.id = p.unit_id " +
+                " LEFT JOIN t_building bd ON bd.id = COALESCE(u.building_id, p.building_id) " +
+                " LEFT JOIN t_parking_space ps ON ps.id = b.parking_id " +
+                " LEFT JOIN t_owner o ON o.id = COALESCE(" +
+                "   b.owner_id, " +
+                "   (SELECT rel.owner_id FROM t_owner_property_rel rel WHERE rel.property_id = b.property_id " +
+                "    AND rel.del_flag = 0 AND rel.rel_status <> 2 ORDER BY rel.id DESC LIMIT 1), " +
+                "   ps.owner_id) " +
+                " WHERE b.del_flag = 0 AND b.status <> 5" +
+                modeWhere +
+                "), filtered AS (" +
+                " SELECT c.PayerKey, MAX(c.PayerOwnerId) AS PayerOwnerId, " +
+                "   MAX(CASE WHEN c.PayerName <> '' THEN c.PayerName ELSE '' END) AS PayerName, " +
+                "   MAX(c.OwnerName) AS OwnerName, " +
+                "   MAX(CASE WHEN c.PayerOwnerId IS NOT NULL THEN 2 " +
+                "            WHEN c.PayerName <> '' THEN 3 " +
+                "            WHEN c.ParkingId IS NOT NULL THEN 1 ELSE 0 END) AS ObjectKind, " +
+                "   MAX(CASE WHEN c.PayerOwnerId IS NOT NULL THEN c.PayerOwnerId " +
+                "            WHEN c.PayerName <> '' THEN 0 " +
+                "            WHEN c.ParkingId IS NOT NULL THEN c.ParkingId ELSE COALESCE(c.PropertyId, 0) END) AS ObjectId, " +
+                "   COALESCE(MIN(NULLIF(c.BuildingNo, '')), '') AS BuildingNo, " +
+                "   COALESCE(MIN(NULLIF(c.UnitNo, '')), '') AS UnitNo, " +
+                "   COALESCE(MIN(NULLIF(c.RoomNo, '')), '') AS RoomNo, " +
+                "   COALESCE(MIN(NULLIF(c.SpaceNo, '')), '') AS SpaceNo, " +
+                "   COUNT(DISTINCT NULLIF(c.SpaceNo, '')) AS SpaceCount, " +
+                "   COUNT(1) AS BillCount, " +
+                "   CAST(COALESCE(SUM(c.Amount - c.PaidAmount), 0) AS REAL) AS UnreceivedAmount " +
+                " FROM candidate c " +
+                " WHERE (@keyword = '' OR c.OwnerName LIKE @like OR c.PayerName LIKE @like " +
+                "   OR c.BuildingNo LIKE @like OR c.UnitNo LIKE @like OR c.RoomNo LIKE @like OR c.SpaceNo LIKE @like " +
+                "   OR REPLACE(COALESCE(c.BuildingNo,'') || COALESCE(c.UnitNo,'') || COALESCE(c.RoomNo,''), ' ', '') LIKE @compactLike) " +
+                " GROUP BY c.PayerKey" +
+                ") ";
+
+            var parameters = new DynamicParameters();
+            parameters.Add("keyword", keyword);
+            parameters.Add("like", "%" + keyword + "%");
+            parameters.Add("compactLike", "%" + CompactAddressKeyword(keyword) + "%");
+
+            int total = connection.ExecuteScalar<int>(
+                candidate + "SELECT COUNT(1) FROM filtered", parameters);
+
+            string sql = candidate +
+                "SELECT PayerKey, PayerOwnerId, PayerName, OwnerName, ObjectKind, ObjectId, " +
+                "BuildingNo, UnitNo, RoomNo, SpaceNo, SpaceCount, BillCount, UnreceivedAmount " +
+                "FROM filtered " +
+                "ORDER BY COALESCE(NULLIF(OwnerName,''), NULLIF(PayerName,''), PayerKey), PayerKey " +
+                "LIMIT @limit OFFSET @offset";
+            parameters.Add("limit", pageSize);
+            parameters.Add("offset", offset);
+
+            return new PageResult<BillPayerOptionDto>
+            {
+                PageIndex = pageIndex,
+                PageSize = pageSize,
+                Total = total,
+                Items = connection.Query<BillPayerOptionDto>(sql, parameters).ToList()
+            };
+        }
+
+        /// <summary>把收费候选口径统一转成 SQL 条件；只引用查询别名 b。</summary>
+        private static void AppendBillCandidateMode(ref string where, BillCandidateMode? mode)
+        {
+            if (!mode.HasValue) { return; }
+            switch (mode.Value)
+            {
+                case BillCandidateMode.AllPublished:
+                    where += " AND b.status <> 5";
+                    break;
+                case BillCandidateMode.Refundable:
+                    where += " AND b.status <> 5 AND b.status <> 4 AND b.paid_amount > 0";
+                    break;
+                case BillCandidateMode.Reducible:
+                    where += " AND b.status <> 5 AND b.status <> 4 AND b.amount > b.paid_amount";
+                    break;
+            }
+        }
+
+        /// <summary>组合地址检索归一化：去掉空格与分隔符，命中“4栋2单元”“4栋201”一类输入。</summary>
+        private static string CompactAddressKeyword(string keyword)
+        {
+            if (string.IsNullOrWhiteSpace(keyword)) { return string.Empty; }
+            return keyword.Trim()
+                .Replace(" ", string.Empty)
+                .Replace("/", string.Empty)
+                .Replace("-", string.Empty);
+        }
+
         public List<BillBatchDto> QueryGenerateLogs(IDbConnection connection)
         {
             string sql = "SELECT gl.id, 'BILL-' || gl.id AS BatchNo, " +

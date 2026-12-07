@@ -79,6 +79,12 @@ namespace PropertyManagement.Server.Domain.Repositories
             int id, int remainingFail, string remainingFailDetail, int retriedCount);
         PageResult<BillListItemDto> QueryBills(IDbConnection connection, BillQueryRequest query);
 
+        /// <summary>
+        /// v2.3.0：收费候选缴费对象查询。按统一缴费人身份键聚合、服务端关键字检索后分页，
+        /// 供收款登记「缴费对象」与退款减免调整「关联对象」共用。
+        /// </summary>
+        PageResult<BillPayerOptionDto> QueryBillPayerOptions(IDbConnection connection, BillPayerQueryRequest query);
+
         /// <summary>账单生成批次列表（CHG-M4-10：PG-FIN-02 批次工作台）。</summary>
         List<BillBatchDto> QueryGenerateLogs(IDbConnection connection);
 

@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Media;
+using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Win32;
@@ -166,6 +167,9 @@ namespace PropertyManagement.Client.ViewModels
     /// <summary>关联房产选项（PG-FIN-04）。</summary>
     public class RefundPropertyOption
     {
+        /// <summary>v2.3.0：服务端稳定缴费对象键。</summary>
+        public string PayerKey { get; set; }
+
         /// <summary>CHG-v1.1.0-13：关联对象类型 —— 0 房产／1 车位／2 业主直缴（车位与业主直缴账单也需可登记调整）。</summary>
         public int ObjectKind { get; set; }
 
@@ -297,9 +301,26 @@ namespace PropertyManagement.Client.ViewModels
         private RefundAdjustmentDto _pendingRefundRecord;
         /// <summary>CHG-v1.5.0-01：待确认批量删除的记录主键（动作 = 4）。</summary>
         private System.Collections.Generic.List<int> _pendingRecordIds;
+        private const int PickerPageSize = 20;
+        private readonly DispatcherTimer _objectSearchDebounce;
+        private int _objectPage = 1;
+        private int _objectTotal;
+        private int _objectSearchSeq;
+        private int _billPage = 1;
+        private int _billTotal;
+        private int _billLoadSeq;
+        private int _billScopeSeq;
+        private readonly System.Collections.Generic.Dictionary<int, BillListItemDto> _checkedBillDtos
+            = new System.Collections.Generic.Dictionary<int, BillListItemDto>();
 
         public RefundAdjustmentViewModel(IApiClient api) : base(api)
         {
+            _objectSearchDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+            _objectSearchDebounce.Tick += async (s, e) =>
+            {
+                _objectSearchDebounce.Stop();
+                await LoadObjectPageAsync(1);
+            };
             SubmitCommand = new AsyncRelayCommand(SubmitAsync);
             PickAttachmentCommand = new RelayCommand(PickAttachment);
             // CHG-v1.2.0-36：关联账单「删除旧账单」入口 + 共用的确认弹层命令
@@ -308,6 +329,10 @@ namespace PropertyManagement.Client.ViewModels
             CancelActionCommand = new RelayCommand(CancelAction);
             // CHG-v1.5.0-01：最近申请记录「批量删除」入口
             BatchDeleteRecordsCommand = new AsyncRelayCommand(RequestBatchDeleteRecordsAsync);
+            ObjectPrevPageCommand = new AsyncRelayCommand(() => LoadObjectPageAsync(_objectPage - 1), () => CanObjectPrev);
+            ObjectNextPageCommand = new AsyncRelayCommand(() => LoadObjectPageAsync(_objectPage + 1), () => CanObjectNext);
+            BillsPrevPageCommand = new AsyncRelayCommand(() => LoadBillPageAsync(_billPage - 1), () => CanBillsPrev);
+            BillsNextPageCommand = new AsyncRelayCommand(() => LoadBillPageAsync(_billPage + 1), () => CanBillsNext);
             UpdateMethodOptions();
             _ = LoadAsync();
         }
@@ -332,7 +357,8 @@ namespace PropertyManagement.Client.ViewModels
             {
                 if (SetProperty(ref _objectSearchKeyword, value))
                 {
-                    ApplyObjectFilter();
+                    _objectSearchDebounce.Stop();
+                    _objectSearchDebounce.Start();
                 }
             }
         }
@@ -343,7 +369,8 @@ namespace PropertyManagement.Client.ViewModels
         {
             get
             {
-                return "命中 " + FilteredProperties.Count + " / 共 " + Properties.Count + " 个关联对象";
+                return "共 " + _objectTotal + " 个关联对象 · 本页 " +
+                       FilteredProperties.Count(x => x.ObjectKind >= 0) + " 条";
             }
         }
 
@@ -352,6 +379,21 @@ namespace PropertyManagement.Client.ViewModels
         {
             get { return "搜索缴费人 / 楼栋 / 房号（可下拉选择）"; }
         }
+
+        public string ObjectPageText
+        {
+            get { return "第 " + _objectPage + "/" + LastObjectPage + " 页"; }
+        }
+
+        public int LastObjectPage
+        {
+            get { return _objectTotal <= 0 ? 1 : ((_objectTotal + PickerPageSize - 1) / PickerPageSize); }
+        }
+
+        public bool CanObjectPrev { get { return _objectPage > 1; } }
+        public bool CanObjectNext { get { return _objectPage < LastObjectPage; } }
+        public IAsyncRelayCommand ObjectPrevPageCommand { get; }
+        public IAsyncRelayCommand ObjectNextPageCommand { get; }
 
         /// <summary>当前关联对象展示文本（未选=「不指定」）。</summary>
         public string SelectedObjectText
@@ -362,6 +404,21 @@ namespace PropertyManagement.Client.ViewModels
         public ObservableCollection<RefundBillRow> Bills { get; } = new ObservableCollection<RefundBillRow>();
 
         public ObservableCollection<RefundBillRow> FilteredBills { get; } = new ObservableCollection<RefundBillRow>();
+
+        public string BillsPageText
+        {
+            get { return "共 " + _billTotal + " 张 · 第 " + _billPage + "/" + LastBillsPage + " 页"; }
+        }
+
+        public int LastBillsPage
+        {
+            get { return _billTotal <= 0 ? 1 : ((_billTotal + PickerPageSize - 1) / PickerPageSize); }
+        }
+
+        public bool CanBillsPrev { get { return _billPage > 1; } }
+        public bool CanBillsNext { get { return _billPage < LastBillsPage; } }
+        public IAsyncRelayCommand BillsPrevPageCommand { get; }
+        public IAsyncRelayCommand BillsNextPageCommand { get; }
 
         public ObservableCollection<RefundRow> Records { get; } = new ObservableCollection<RefundRow>();
 
@@ -415,38 +472,90 @@ namespace PropertyManagement.Client.ViewModels
                 if (SetProperty(ref _selectedProperty, value))
                 {
                     OnPropertyChanged(nameof(SelectedObjectText));
-                    FilterBills();
+                    _checkedBillDtos.Clear();
+                    _billScopeSeq++;
+                    _ = LoadBillPageAsync(1);
                 }
             }
         }
 
         /// <summary>
-        /// CHG-v1.4.0-06：按关键字过滤「关联对象」候选（本地过滤，候选总数即页面可见的缴费人集合）。
-        /// 「不指定（全部账单可选）」恒在首位、永不被过滤掉 —— 冲正/补收依赖该入口。
+        /// v2.3.0：关联对象改为服务端检索 + 每页 20 条。每次仅替换当前页，旧请求根据序号丢弃。
         /// </summary>
-        private void ApplyObjectFilter()
+        private async Task LoadObjectPageAsync(int pageIndex)
         {
-            string kw = (ObjectSearchKeyword ?? string.Empty).Trim();
-            // 点选后搜索框回填的是所选对象全文 → 视为「未过滤」，再次打开浮层仍能看到全部候选
-            if (_selectedProperty != null && kw.Length > 0 &&
-                string.Equals(kw, _selectedProperty.DisplayText, StringComparison.OrdinalIgnoreCase))
+            int target = pageIndex < 1 ? 1 : pageIndex;
+            int seq = ++_objectSearchSeq;
+            string keyword = (ObjectSearchKeyword ?? string.Empty).Trim();
+            if (_selectedProperty != null && keyword.Length > 0 &&
+                string.Equals(keyword, _selectedProperty.DisplayText, StringComparison.OrdinalIgnoreCase))
             {
-                kw = string.Empty;
+                keyword = string.Empty;
             }
-            FilteredProperties.Clear();
-            foreach (RefundPropertyOption option in Properties)
+            try
             {
-                if (option.ObjectKind < 0)
+                PageResult<BillPayerOptionDto> page = await Api.QueryBillPayerOptionsAsync(new BillPayerQueryRequest
                 {
-                    FilteredProperties.Add(option);
-                    continue;
-                }
-                if (kw.Length == 0 || option.DisplayText.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)
+                    PageIndex = target,
+                    PageSize = PickerPageSize,
+                    Keyword = keyword,
+                    CandidateMode = CurrentCandidateMode(),
+                    ExcludeArchived = true
+                });
+                if (seq != _objectSearchSeq) { return; }
+
+                int last = page.Total <= 0 ? 1 : ((page.Total + PickerPageSize - 1) / PickerPageSize);
+                if (target > last)
                 {
-                    FilteredProperties.Add(option);
+                    target = last;
+                    page = await Api.QueryBillPayerOptionsAsync(new BillPayerQueryRequest
+                    {
+                        PageIndex = target,
+                        PageSize = PickerPageSize,
+                        Keyword = keyword,
+                        CandidateMode = CurrentCandidateMode(),
+                        ExcludeArchived = true
+                    });
+                    if (seq != _objectSearchSeq) { return; }
                 }
+
+                _objectPage = target;
+                _objectTotal = page.Total;
+                Properties.Clear();
+                foreach (BillPayerOptionDto dto in page.Items)
+                {
+                    Properties.Add(new RefundPropertyOption
+                    {
+                        PayerKey = dto.PayerKey,
+                        ObjectKind = dto.ObjectKind,
+                        ObjectId = dto.ObjectId,
+                        PayerOwnerId = dto.PayerOwnerId,
+                        PayerName = string.IsNullOrWhiteSpace(dto.PayerName) ? null : dto.PayerName.Trim(),
+                        OwnerName = dto.OwnerName ?? "",
+                        BuildingNo = dto.BuildingNo,
+                        UnitNo = dto.UnitNo,
+                        RoomNo = dto.RoomNo,
+                        SpaceNo = dto.SpaceNo,
+                        SpaceCount = dto.SpaceCount,
+                        BillCount = dto.BillCount
+                    });
+                }
+                RefundPropertyOption keep = _selectedProperty == null || string.IsNullOrWhiteSpace(_selectedProperty.PayerKey)
+                    ? null
+                    : Properties.FirstOrDefault(x => string.Equals(x.PayerKey, _selectedProperty.PayerKey, StringComparison.Ordinal));
+                if (keep != null) { _selectedProperty = keep; OnPropertyChanged(nameof(SelectedProperty)); }
+
+                FilteredProperties.Clear();
+                FilteredProperties.Add(new RefundPropertyOption { ObjectKind = -1 });
+                foreach (RefundPropertyOption option in Properties) { FilteredProperties.Add(option); }
+                OnPropertyChanged(nameof(ObjectMatchText));
+                OnPropertyChanged(nameof(SelectedObjectText));
+                RaiseObjectPageState();
             }
-            OnPropertyChanged(nameof(ObjectMatchText));
+            catch (Exception ex)
+            {
+                if (seq == _objectSearchSeq) { ErrorText = "关联对象加载失败：" + ex.Message; }
+            }
         }
 
         /// <summary>
@@ -457,10 +566,9 @@ namespace PropertyManagement.Client.ViewModels
         {
             if (option == null) { return; }
             SelectedProperty = option;
-            // 回填显示（不触发过滤把当前选中项过滤掉：赋值后立即恢复全量候选视图）
             _objectSearchKeyword = option.DisplayText;
+            _objectSearchDebounce.Stop();
             OnPropertyChanged(nameof(ObjectSearchKeyword));
-            ApplyObjectFilter();
             IsObjectPickerOpen = false;
         }
 
@@ -500,10 +608,17 @@ namespace PropertyManagement.Client.ViewModels
             }
         }
 
-        /// <summary>已勾选账单（当前页签候选口径筛选后的行）。</summary>
+        /// <summary>已勾选账单（跨页保留；以 BillId 为唯一键）。</summary>
         private System.Collections.Generic.List<RefundBillRow> CheckedBills
         {
-            get { return FilteredBills.Where(x => x.IsChecked).ToList(); }
+            get
+            {
+                return _checkedBillDtos.Values
+                    .OrderBy(x => x.DueAt)
+                    .ThenBy(x => x.Id)
+                    .Select(x => new RefundBillRow { Dto = x })
+                    .ToList();
+            }
         }
 
         public int CheckedBillCount { get { return CheckedBills.Count; } }
@@ -516,7 +631,7 @@ namespace PropertyManagement.Client.ViewModels
         /// </summary>
         public bool CanSelectAllBills
         {
-            get { return FilteredBills.Count > 0; }
+            get { return _billTotal > 0; }
         }
 
         /// <summary>全选可用性提示（放在「全选」右侧，说明当前全选的作用域）。</summary>
@@ -527,23 +642,28 @@ namespace PropertyManagement.Client.ViewModels
                 if (!CanSelectAllBills) { return "当前没有候选账单可全选"; }
                 if (_selectedProperty == null || _selectedProperty.ObjectKind < 0)
                 {
-                    // CHG-v1.4.0-07：未指定关联对象 → 作用域＝全部候选账单（跨对象），提交前必须确认
-                    return "全选范围：全部候选账单 " + FilteredBills.Count + " 张（未指定关联对象，提交前需确认）";
+                    return "全选范围：全部候选账单 " + _billTotal + " 张，跨页累计（提交前需确认）";
                 }
-                return "全选范围：本关联对象下 " + FilteredBills.Count + " 张候选账单";
+                return "全选范围：本关联对象下 " + _billTotal + " 张候选账单，跨页累计";
             }
         }
 
         /// <summary>全选：作用域＝当前候选列表（退款/调整＝有实缴；减免＝有未收余额）。</summary>
         public bool IsSelectAllBills
         {
-            get { return FilteredBills.Count > 0 && FilteredBills.All(x => x.IsChecked); }
+            get { return _billTotal > 0 && _checkedBillDtos.Count >= _billTotal; }
             set
             {
-                // CHG-v1.4.0-07：解除「不指定关联对象」时的禁用，作用域仍是当前候选列表
-                if (value && FilteredBills.Count == 0) { return; }
-                foreach (RefundBillRow row in FilteredBills) { row.IsChecked = value; }
-                NotifyBillPickerChanged();
+                if (value)
+                {
+                    _ = SelectAllCandidateBillsAsync();
+                }
+                else
+                {
+                    _checkedBillDtos.Clear();
+                    foreach (RefundBillRow row in FilteredBills) { row.IsChecked = false; }
+                    NotifyBillPickerChanged();
+                }
             }
         }
 
@@ -580,7 +700,14 @@ namespace PropertyManagement.Client.ViewModels
 
         private void OnBillRowChanged(object sender, System.ComponentModel.PropertyChangedEventArgs e)
         {
-            if (e.PropertyName == nameof(PaymentBillRow.IsChecked)) { NotifyBillPickerChanged(); }
+            if (e.PropertyName != nameof(PaymentBillRow.IsChecked)) { return; }
+            var row = sender as RefundBillRow;
+            if (row != null && row.Dto != null)
+            {
+                if (row.IsChecked) { _checkedBillDtos[row.Dto.Id] = row.Dto; }
+                else { _checkedBillDtos.Remove(row.Dto.Id); }
+            }
+            NotifyBillPickerChanged();
         }
 
         private void NotifyBillPickerChanged()
@@ -622,7 +749,15 @@ namespace PropertyManagement.Client.ViewModels
         private decimal BillCap(RefundBillRow row)
         {
             if (row == null || row.Dto == null) { return 0m; }
-            return _refundType == 1 ? row.UnreceivedAmount : row.Dto.PaidAmount;
+            if (_refundType == 1) { return row.UnreceivedAmount; }
+            if (_refundType == 2)
+            {
+                string method = MethodOptions.Count > MethodIndex && MethodIndex >= 0 ? MethodOptions[MethodIndex] : string.Empty;
+                bool supplement = (method ?? string.Empty).IndexOf("补收", StringComparison.Ordinal) >= 0 ||
+                                  (method ?? string.Empty).IndexOf("调增", StringComparison.Ordinal) >= 0;
+                return supplement ? row.UnreceivedAmount : row.Dto.PaidAmount;
+            }
+            return row.Dto.PaidAmount;
         }
 
         /// <summary>金额标签（批量时标注为「合计」——CHG-v1.2.0-37）。</summary>
@@ -650,10 +785,12 @@ namespace PropertyManagement.Client.ViewModels
                         default: FormTitle = "账务调整"; AmountLabel = "冲正或补收金额"; break;
                     }
                     RefreshLargeHint();
-                    // CHG-v1.1.2-40：页签决定候选口径（退款/调整＝有实缴；减免＝有未收余额）与行内金额提示，
-                    // 因此切换页签要重筛候选并刷新提示（旧口径下候选固定为「已缴账单」，减免会选不到未缴账单）。
+                    // v2.3.0：页签决定服务端候选口径；切换时清空跨页选择并重新加载第 1 页。
+                    _checkedBillDtos.Clear();
+                    _billScopeSeq++;
                     RefreshRowMoneyText();
-                    FilterBills();
+                    _ = LoadObjectPageAsync(1);
+                    _ = LoadBillPageAsync(1);
                     OnPropertyChanged(nameof(DirectionHint));
                 }
             }
@@ -666,6 +803,11 @@ namespace PropertyManagement.Client.ViewModels
             {
                 if (SetProperty(ref _methodIndex, value))
                 {
+                    if (RefundType == 2)
+                    {
+                        RefreshRowMoneyText();
+                        NotifyBillPickerChanged();
+                    }
                     OnPropertyChanged(nameof(DirectionHint));
                 }
             }
@@ -772,80 +914,11 @@ namespace PropertyManagement.Client.ViewModels
         {
             await RunAsync(async () =>
             {
-            Bills.Clear();
-            Properties.Clear();
-            // CHG-v1.1.2-12：关联对象改为**可选**（不选＝不按对象过滤，候选为全部已缴账单），
-            // 用于无关联对象/无关联账单的冲正与补收登记。
-            Properties.Add(new RefundPropertyOption
-            {
-                ObjectKind = -1,
-                ObjectId = 0,
-                // CHG-v1.1.2-40：候选含「已缴账单」（退款/调整）与「有未收余额的账单」（减免）
-                // CHG-v1.2.0-34：文案由 ObjectKind=-1 派生为「不指定（全部账单可选）」
-            });
-            // CHG-v1.2.0-36：候选排除「已删除（归档）的旧账单」—— 用户在关联账单里删除的旧账单不再出现，
-            // 关联对象的「账单 N 笔」也随之同步（笔数由本候选集合派生）。
-            var page = await Api.QueryBillsAsync(new BillQueryRequest { PageSize = 200, ExcludeArchived = true });
-                // CHG-v1.1.2-40：候选口径拆分 —— 减免的登记对象是「还没收到的钱」，未缴账单同样要能选到；
-                // 草稿（未发布）一律不参与登记。这里取并集，具体由 FilterBills 按当前页签收敛。
-                var paid = page.Items.Where(x => x.Status != BillStatus.Draft &&
-                        (x.PaidAmount > 0 || x.Amount > x.PaidAmount)).ToList();
-                // CHG-v1.2.0-34：关联对象改为**按缴费人（业主）聚合** —— 口径与收款登记缴费对象一致：
-                // 原先按「缴费对象」分组，同一业主名下的房产账单 / 车位账单 / 业主直缴账单会各自成为一条，
-                // 下拉里出现「同一位业主多条」的噪音（负责人反馈）；现改为按缴费人聚合，一位业主只一条，
-                // 选中即关联其名下**全部**关联账单。找不到缴费人的账单（无主对象）仍按对象兜底分组，不漏账；
-                // 自定义缴费对象（无档案）按手工填写的名称聚合。
-                var payerGroups = paid.GroupBy(x => x.PayerOwnerId.HasValue
-                        ? "payer:" + x.PayerOwnerId.Value
-                        : (!string.IsNullOrWhiteSpace(x.PayerName) ? "name:" + x.PayerName.Trim()
-                            : (x.OwnerId.HasValue ? "owner:" + x.OwnerId.Value
-                                : (x.ParkingId.HasValue ? "parking:" + x.ParkingId.Value
-                                    : "property:" + x.PropertyId.Value))))
-                    .OrderBy(g => g.First().OwnerName).ThenBy(g => g.Key);
-                foreach (var g in payerGroups)
-                {
-                    var first = g.First();
-                    string payerName = string.IsNullOrWhiteSpace(first.PayerName) ? null : first.PayerName.Trim();
-                    // 主房产：优先取该缴费人自己的房产账单（按楼栋 → 房号），
-                    // 否则回落到服务端已按「缴费人名下主房产」回填过楼栋/房号的账单行（车位 / 业主直缴）
-                    var primaryProperty = g.Where(x => x.PropertyId.HasValue)
-                            .OrderBy(x => x.BuildingNo).ThenBy(x => x.RoomNo).FirstOrDefault()
-                        ?? g.Where(x => !string.IsNullOrEmpty(x.BuildingNo) || !string.IsNullOrEmpty(x.RoomNo))
-                            .OrderBy(x => x.BuildingNo).ThenBy(x => x.RoomNo).FirstOrDefault();
-                    var spaceBills = g.Where(x => !string.IsNullOrEmpty(x.SpaceNo)).ToList();
-                    int kind = first.PayerOwnerId.HasValue
-                        ? 2
-                        : (payerName != null
-                            ? 3
-                            : (first.ParkingId.HasValue ? 1 : 0));
-                    Properties.Add(new RefundPropertyOption
-                    {
-                        ObjectKind = kind,
-                        ObjectId = kind == 3 ? 0 : (first.OwnerId ?? first.ParkingId ?? first.PropertyId ?? 0),
-                        PayerName = payerName,
-                        // CHG-v1.2.0-34：按缴费人聚合（选定后关联其名下全部账单）
-                        PayerOwnerId = first.PayerOwnerId,
-                        OwnerName = first.OwnerName ?? "",
-                        BuildingNo = primaryProperty == null ? null : primaryProperty.BuildingNo,
-                        // CHG-v1.2.0-33：单元随主房产带出（业主-房产关系绑定房产填了单元即有值）
-                        UnitNo = primaryProperty == null ? null : primaryProperty.UnitNo,
-                        RoomNo = primaryProperty == null ? null : primaryProperty.RoomNo,
-                        SpaceNo = spaceBills.Count == 0 ? null : spaceBills[0].SpaceNo,
-                        SpaceCount = spaceBills.Select(x => x.SpaceNo).Distinct().Count(),
-                        BillCount = g.Count()
-                    });
-                }
-                foreach (var dto in paid.OrderBy(x => x.DueAt).ThenBy(x => x.Id))
-                {
-                    Bills.Add(new RefundBillRow { Dto = dto });
-                }
-                // CHG-v1.1.2-40：行内金额提示须在筛选（SelectedProperty 赋值会触发 FilterBills）之前就绪
-                RefreshRowMoneyText();
-                // CHG-v1.4.0-06：「关联对象」候选视图（搜索过滤用）与候选本体同步重建
-                ApplyObjectFilter();
-                // 默认仍选第一个真实对象（保持原便利性）；「不指定」作为可选入口供冲正/补收使用
-                // CHG-v1.1.2-17：关联对象默认「不指定（全部已缴账单可选）」—— 由用户自己决定是否要选关联对象
-                SelectedProperty = Properties.FirstOrDefault();
+                _checkedBillDtos.Clear();
+                _billScopeSeq++;
+                SelectedProperty = null;
+                await LoadObjectPageAsync(1);
+                await LoadBillPageAsync(1);
                 RefreshLargeHint();
 
                 foreach (RefundRow row in Records) { row.PropertyChanged -= OnRecordRowChanged; }
@@ -868,34 +941,128 @@ namespace PropertyManagement.Client.ViewModels
             }, "退款记录已加载");
         }
 
-        private void FilterBills()
+        /// <summary>v2.3.0：关联账单服务端分页，每页 20 条。</summary>
+        private async Task LoadBillPageAsync(int pageIndex)
         {
-            foreach (RefundBillRow row in FilteredBills) { row.PropertyChanged -= OnBillRowChanged; }
-            FilteredBills.Clear();
-            var filtered = Bills.Where(IsCandidate)
-                .Where(x => _selectedProperty == null || IsSameObject(x.Dto, _selectedProperty))
-                .OrderBy(x => x.Dto.DueAt).ThenBy(x => x.Dto.Id).ToList();
-            foreach (var item in filtered)
+            int seq = ++_billLoadSeq;
+            int target = pageIndex < 1 ? 1 : pageIndex;
+            try
             {
-                item.IsChecked = false;
-                item.PropertyChanged += OnBillRowChanged;
-                FilteredBills.Add(item);
+                PageResult<BillListItemDto> page = await Api.QueryBillsAsync(BuildBillQuery(target, PickerPageSize));
+                if (seq != _billLoadSeq) { return; }
+                int last = page.Total <= 0 ? 1 : ((page.Total + PickerPageSize - 1) / PickerPageSize);
+                if (target > last)
+                {
+                    target = last;
+                    page = await Api.QueryBillsAsync(BuildBillQuery(target, PickerPageSize));
+                    if (seq != _billLoadSeq) { return; }
+                }
+
+                _billPage = target;
+                _billTotal = page.Total;
+                foreach (RefundBillRow row in FilteredBills) { row.PropertyChanged -= OnBillRowChanged; }
+                FilteredBills.Clear();
+                Bills.Clear();
+                foreach (BillListItemDto dto in page.Items.GroupBy(x => x.Id).Select(g => g.First())
+                    .OrderBy(x => x.DueAt).ThenBy(x => x.Id))
+                {
+                    var row = new RefundBillRow
+                    {
+                        Dto = dto
+                    };
+                    row.IsChecked = _checkedBillDtos.ContainsKey(dto.Id);
+                    row.PropertyChanged += OnBillRowChanged;
+                    FilteredBills.Add(row);
+                    Bills.Add(row);
+                }
+                SelectedBill = FilteredBills.FirstOrDefault();
+                RefreshRowMoneyText();
+                NotifyBillPickerChanged();
+                RaiseBillPageState();
             }
-            SelectedBill = FilteredBills.FirstOrDefault();
-            // 勾选已全部清空 → 金额归 0（由 NotifyBillPickerChanged → SyncAmountWithCheckedBills 统一处理）
-            NotifyBillPickerChanged();
+            catch (Exception ex)
+            {
+                if (seq == _billLoadSeq) { ErrorText = "关联账单加载失败：" + ex.Message; }
+            }
         }
 
-        /// <summary>
-        /// CHG-v1.1.2-40：候选口径随页签 —— 减免＝有未收余额的账单（调减应收），
-        /// 退款/账务调整＝有实缴的账单（冲减实缴）；已冲正账单仅「账务调整」可用于冲正/补收。
-        /// </summary>
-        private bool IsCandidate(RefundBillRow row)
+        private BillQueryRequest BuildBillQuery(int pageIndex, int pageSize)
         {
-            if (row == null || row.Dto == null) { return false; }
-            if (row.Dto.Status == BillStatus.Draft) { return false; }
-            if (_refundType != 2 && row.Dto.Status == BillStatus.Reversed) { return false; }
-            return _refundType == 1 ? row.UnreceivedAmount > 0m : row.Dto.PaidAmount > 0m;
+            RefundPropertyOption option = _selectedProperty;
+            bool hasObject = option != null && option.ObjectKind >= 0;
+            return new BillQueryRequest
+            {
+                PayerOwnerId = hasObject ? option.PayerOwnerId : null,
+                PayerName = hasObject ? option.PayerName : null,
+                OwnerId = hasObject && !option.PayerOwnerId.HasValue && string.IsNullOrEmpty(option.PayerName) &&
+                          option.ObjectKind == 2 ? (int?)option.ObjectId : null,
+                PropertyId = hasObject && !option.PayerOwnerId.HasValue && string.IsNullOrEmpty(option.PayerName) &&
+                             option.ObjectKind != 2 ? (int?)option.ObjectId : null,
+                CandidateMode = CurrentCandidateMode(),
+                ExcludeArchived = true,
+                PageIndex = pageIndex,
+                PageSize = pageSize
+            };
+        }
+
+        private BillCandidateMode CurrentCandidateMode()
+        {
+            if (_refundType == 0) { return BillCandidateMode.Refundable; }
+            if (_refundType == 1) { return BillCandidateMode.Reducible; }
+            return BillCandidateMode.AllPublished;
+        }
+
+        private async Task SelectAllCandidateBillsAsync()
+        {
+            int scope = _billScopeSeq;
+            int seq = ++_billLoadSeq;
+            var all = new System.Collections.Generic.Dictionary<int, BillListItemDto>();
+            int pageIndex = 1;
+            int total = 0;
+            try
+            {
+                do
+                {
+                    PageResult<BillListItemDto> page = await Api.QueryBillsAsync(BuildBillQuery(pageIndex, 200));
+                    if (scope != _billScopeSeq || seq != _billLoadSeq) { return; }
+                    total = page.Total;
+                    foreach (BillListItemDto dto in page.Items) { all[dto.Id] = dto; }
+                    pageIndex++;
+                }
+                while ((pageIndex - 1) * 200 < total);
+
+                _checkedBillDtos.Clear();
+                foreach (var pair in all) { _checkedBillDtos[pair.Key] = pair.Value; }
+                foreach (RefundBillRow row in FilteredBills)
+                {
+                    if (row.Dto != null) { row.IsChecked = _checkedBillDtos.ContainsKey(row.Dto.Id); }
+                }
+                NotifyBillPickerChanged();
+            }
+            catch (Exception ex)
+            {
+                ErrorText = "全选候选账单失败：" + ex.Message;
+            }
+        }
+
+        private void RaiseObjectPageState()
+        {
+            OnPropertyChanged(nameof(ObjectPageText));
+            OnPropertyChanged(nameof(LastObjectPage));
+            OnPropertyChanged(nameof(CanObjectPrev));
+            OnPropertyChanged(nameof(CanObjectNext));
+            ObjectPrevPageCommand.NotifyCanExecuteChanged();
+            ObjectNextPageCommand.NotifyCanExecuteChanged();
+        }
+
+        private void RaiseBillPageState()
+        {
+            OnPropertyChanged(nameof(BillsPageText));
+            OnPropertyChanged(nameof(LastBillsPage));
+            OnPropertyChanged(nameof(CanBillsPrev));
+            OnPropertyChanged(nameof(CanBillsNext));
+            BillsPrevPageCommand.NotifyCanExecuteChanged();
+            BillsNextPageCommand.NotifyCanExecuteChanged();
         }
 
         /// <summary>
@@ -903,35 +1070,16 @@ namespace PropertyManagement.Client.ViewModels
         /// </summary>
         private void RefreshRowMoneyText()
         {
-            foreach (RefundBillRow row in Bills)
+            foreach (RefundBillRow row in FilteredBills)
             {
                 if (row.Dto == null) { continue; }
-                row.PickerMoneyText = _refundType == 1
+                string method = MethodOptions.Count > MethodIndex && MethodIndex >= 0 ? MethodOptions[MethodIndex] : string.Empty;
+                bool supplement = _refundType == 2 &&
+                                  ((method ?? string.Empty).IndexOf("补收", StringComparison.Ordinal) >= 0 ||
+                                   (method ?? string.Empty).IndexOf("调增", StringComparison.Ordinal) >= 0);
+                row.PickerMoneyText = (_refundType == 1 || supplement)
                     ? "未收 ¥" + row.UnreceivedAmount.ToString("N2")
                     : "实缴 ¥" + row.Dto.PaidAmount.ToString("N2");
-            }
-        }
-
-        /// <summary>
-        /// 账单是否属于所选关联对象。
-        /// CHG-v1.2.0-34：**优先按缴费人（业主）判定** —— 选中一位业主即关联其名下全部账单
-        /// （房产 / 车位 / 业主直缴一并命中）；找不到缴费人的账单与自定义缴费对象仍按原对象口径匹配。
-        /// </summary>
-        private static bool IsSameObject(BillListItemDto bill, RefundPropertyOption option)
-        {
-            if (bill == null || option == null) { return false; }
-            if (option.ObjectKind < 0) { return true; }   // 不指定对象：全部候选
-            if (option.PayerOwnerId.HasValue)
-            {
-                return bill.PayerOwnerId == option.PayerOwnerId;
-            }
-            switch (option.ObjectKind)
-            {
-                case 3: return string.Equals((bill.PayerName ?? string.Empty).Trim(), option.PayerName ?? string.Empty,
-                            StringComparison.OrdinalIgnoreCase);
-                case 2: return bill.OwnerId == option.ObjectId;
-                case 1: return bill.ParkingId == option.ObjectId;
-                default: return bill.PropertyId == option.ObjectId;
             }
         }
 

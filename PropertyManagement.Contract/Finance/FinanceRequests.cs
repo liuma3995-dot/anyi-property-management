@@ -270,6 +270,32 @@ namespace PropertyManagement.Contract.Finance
         public bool BatchCleared { get; set; }
     }
 
+    /// <summary>
+    /// 收费候选账单口径（v2.3.0）：由服务端统一解释，避免收款、退款、减免、调整各自拼状态条件。
+    /// </summary>
+    public enum BillCandidateMode
+    {
+        /// <summary>全部已发布账单（排除草稿）；账务调整、普通账单查询使用。</summary>
+        AllPublished = 0,
+        /// <summary>可退款账单：已发布、未冲正、实缴金额大于 0。</summary>
+        Refundable = 1,
+        /// <summary>可减免账单：已发布、未冲正、未收金额大于 0。</summary>
+        Reducible = 2
+    }
+
+    /// <summary>缴费对象候选查询（v2.3.0：服务端按缴费人聚合 + 关键字检索 + 分页）。</summary>
+    public class BillPayerQueryRequest : PageRequest
+    {
+        /// <summary>候选账单口径；默认全部已发布账单。</summary>
+        public BillCandidateMode CandidateMode { get; set; }
+
+        /// <summary>仅统计仍有未收金额的账单（收款登记缴费对象使用）。</summary>
+        public bool ArrearsOnly { get; set; }
+
+        /// <summary>排除收款登记「应缴明细」已归档的已结清账单。</summary>
+        public bool ExcludeArchived { get; set; }
+    }
+
     /// <summary>账单查询条件（UC-FIN-007 欠费台账/账单列表，分页）。</summary>
     public class BillQueryRequest : PageRequest
     {
@@ -296,6 +322,11 @@ namespace PropertyManagement.Contract.Finance
         public DateTime? DueFrom { get; set; }
         public DateTime? DueTo { get; set; }
         public bool ArrearsOnly { get; set; }
+
+        /// <summary>
+        /// v2.3.0：收费候选账单统一口径。为 null 时保持历史普通账单查询；收费候选入口显式传入。
+        /// </summary>
+        public BillCandidateMode? CandidateMode { get; set; }
 
         /// <summary>
         /// CHG-v1.2.0-31：排除「已归档」账单（收款登记「应缴明细」记录管理口径）。

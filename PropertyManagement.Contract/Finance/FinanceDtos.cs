@@ -247,6 +247,44 @@ namespace PropertyManagement.Contract.Finance
         /// <summary>CHG-v1.1.2-26：出账时使用的公式快照。</summary>
         public string FormulaSnapshot { get; set; }
     }
+
+    /// <summary>
+    /// 收款登记「缴费对象」/退款减免调整「关联对象」候选（v2.3.0）。
+    /// 按稳定 PayerKey 聚合，同一业主名下房产、车位与业主直缴账单只出现一条。
+    /// </summary>
+    public class BillPayerOptionDto
+    {
+        /// <summary>稳定业务键：payer:业主主键 / name:自定义对象名称 / parking:车位主键 / property:房产主键。</summary>
+        public string PayerKey { get; set; }
+
+        /// <summary>缴费人（业主）主键；自定义缴费对象为空。</summary>
+        public int? PayerOwnerId { get; set; }
+
+        /// <summary>自定义缴费对象名称；业主账单为空。</summary>
+        public string PayerName { get; set; }
+
+        /// <summary>业主姓名；自定义缴费对象为空。</summary>
+        public string OwnerName { get; set; }
+
+        /// <summary>关联对象类型：0 房产、1 车位、2 业主、3 自定义缴费对象。</summary>
+        public int ObjectKind { get; set; }
+
+        /// <summary>无缴费人时的兜底对象主键。</summary>
+        public int ObjectId { get; set; }
+
+        public string BuildingNo { get; set; }
+        public string UnitNo { get; set; }
+        public string RoomNo { get; set; }
+        public string SpaceNo { get; set; }
+        public int SpaceCount { get; set; }
+
+        /// <summary>当前候选口径下的账单笔数。</summary>
+        public int BillCount { get; set; }
+
+        /// <summary>当前候选口径下的未收金额合计。</summary>
+        public decimal UnreceivedAmount { get; set; }
+    }
+
     /// <summary>计费周期（t_billing_cycle）。</summary>
     public class BillingCycleDto
     {

@@ -1,6 +1,6 @@
 # API 接口契约
 
-> 适用版本：安怡物业管理系统 2.2.0 ｜ 基址：`http://127.0.0.1:5210/api/v1`（仅绑定回环地址）
+> 适用版本：安怡物业管理系统 2.3.0 ｜ 基址：`http://127.0.0.1:5210/api/v1`（仅绑定回环地址）
 > 契约代码：`PropertyManagement.Contract`（前后端同源引用，DTO/枚举/错误码）
 ## 一、通用规范
 
@@ -143,7 +143,8 @@ Invoke-RestMethod http://127.0.0.1:5210/api/v1/health | Select-Object -ExpandPro
 | UC-FIN-002 发布 | POST | /billing/bills/publish | BillPublishRequest | BillGenerateLogDto |
 | UC-FIN-002 失败清单 | GET | /billing/bills/generate-logs/{id}/failures | — | List\<BillDto\> |
 | UC-FIN-002 失败对象重推（FL-FIN-01：按失败清单重新出账，并收敛源批次失败清单；全部成功 → 源批次状态「已重推」Retried） | POST | /billing/bills/generate-logs/{id}/retry | BillRetryRequest | BillGenerateLogDto |
-| UC-FIN-002 账单列表 | GET | /billing/bills（可按 ownerId / **payerOwnerId** / **payerName** 取账单；payerOwnerId＝按缴费人取全部欠费，payerName＝按自定义缴费对象名称取全部欠费） | BillQueryRequest | PageResult\<BillDto\> |
+| UC-FIN-002 账单列表 | GET | /billing/bills（可按 ownerId / **payerOwnerId** / **payerName** 取账单；payerOwnerId＝按缴费人取全部账单，payerName＝按自定义缴费对象名称取全部账单；v2.3.0 新增 `candidateMode` 统一候选口径） | BillQueryRequest | PageResult\<BillListItemDto\> |
+| v2.3.0 收费候选缴费对象 | GET | /billing/bill-payers（按缴费人聚合、关键字检索、每页 20 条；与收款登记缴费对象、退款减免调整关联对象共用同一 `payerKey` 口径） | BillPayerQueryRequest（candidateMode / arrearsOnly / excludeArchived） | PageResult\<BillPayerOptionDto\> |
 | UC-FIN-002 **账单单据的楼栋/房号回填**（v1.1.2 CHG-53：`buildingNo` / `roomNo` 在账单自身无房产时按**账单缴费人名下主房产**（业主-房产关系，按楼栋→房号取同一套）回填 —— 覆盖业主直缴与**车位账单**；`spaceNo` 恒为车位编号。缴费人名下确无房产时 `buildingNo` / `roomNo` 为空，由界面用具名对象兜底展示） | GET | /billing/bills、/billing/bills/arrears | BillQueryRequest | PageResult\<BillListItemDto\> |
 | UC-FIN-007 欠费台账（v1.1.2 CHG-54：响应新增 `cycleStart` / `cycleEnd` —— 账单**真实账期**，台账「欠费期间」列直接引用，不再按到期日倒推一个月推算；`dueAt` 仍为到期日＝账期结束日 + 宽限天数，`agingDays` ＝ 今天 − 到期日，负数表示未到期） | GET | /billing/bills/arrears | BillQueryRequest（arrearsOnly） | PageResult\<ArrearDto\> |
 | UC-FIN-007 **移出台账**（v1.1.2：单条/批量；只影响台账可见性，**不软删账单**，其它模块数据不变） | POST | /billing/bills/arrears/dismiss | ArrearDismissRequest(billIds, reason) | `int`（影响条数） |

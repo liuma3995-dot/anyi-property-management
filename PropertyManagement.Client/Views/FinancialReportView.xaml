@@ -137,13 +137,21 @@
                     </Grid.RowDefinitions>
                     <TextBlock Grid.Row="0" Text="{Binding TableTitle}" FontSize="13" FontWeight="Bold"
                                Foreground="{StaticResource TextPrimaryBrush}" Margin="16,0,0,0" VerticalAlignment="Center" />
-                    <DataGrid Grid.Row="1" ItemsSource="{Binding SummaryRows}" IsReadOnly="True">
+                    <DataGrid x:Name="SummaryGrid" Grid.Row="1" ItemsSource="{Binding SummaryRows}" IsReadOnly="True">
                         <DataGrid.Columns>
                             <DataGridTextColumn Header="项目" Width="*" Binding="{Binding Category}" ElementStyle="{StaticResource GridCellText}" />
                             <DataGridTextColumn Header="本期金额" Width="150" Binding="{Binding CurrentAmountText}" ElementStyle="{StaticResource GridCellText}" />
                             <DataGridTextColumn Header="上期金额" Width="150" Binding="{Binding PreviousAmountText}" ElementStyle="{StaticResource GridCellText}" />
                             <DataGridTextColumn Header="环比" Width="100" Binding="{Binding MoMText}" ElementStyle="{StaticResource GridCellText}" />
-                            <DataGridTextColumn Width="150" Binding="{Binding QuarterTotalText}" Header="{Binding DataContext.PeriodCumulativeLabel, RelativeSource={RelativeSource AncestorType={x:Type DataGrid}}}" ElementStyle="{StaticResource GridCellText}" />
+                            <!-- v2.3.0：DataGridColumn 不在可视树中，Header 属性直接使用 RelativeSource 不会解析。
+                                 改为 HeaderTemplate 在表头容器内绑定 DataGrid.DataContext，动态显示“本季累计/本年累计”。 -->
+                            <DataGridTextColumn Width="150" Binding="{Binding QuarterTotalText}" ElementStyle="{StaticResource GridCellText}">
+                                <DataGridTextColumn.HeaderTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding DataContext.PeriodCumulativeLabel, RelativeSource={RelativeSource AncestorType={x:Type DataGrid}}}" />
+                                    </DataTemplate>
+                                </DataGridTextColumn.HeaderTemplate>
+                            </DataGridTextColumn>
                             <DataGridTextColumn Header="备注" Width="140" Binding="{Binding Remark}" ElementStyle="{StaticResource GridCellText}" />
                         </DataGrid.Columns>
                     </DataGrid>

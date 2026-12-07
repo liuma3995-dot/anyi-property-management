@@ -1599,6 +1599,20 @@ namespace PropertyManagement.Server.Services
             }
         }
 
+        /// <summary>
+        /// v2.3.0：收费候选缴费对象（服务端聚合、检索、分页）。
+        /// </summary>
+        public PageResult<BillPayerOptionDto> QueryBillPayerOptions(BillPayerQueryRequest query)
+        {
+            using (IDbConnection connection = _connectionFactory.OpenConnection())
+            using (IDbTransaction transaction = connection.BeginTransaction())
+            {
+                _finance.MarkOverdue(connection, transaction, DateTime.Now);
+                transaction.Commit();
+                return _finance.QueryBillPayerOptions(connection, query ?? new BillPayerQueryRequest());
+            }
+        }
+
         public PaymentStatisticsDto GetPaymentStatistics()
         {
             using (IDbConnection connection = _connectionFactory.OpenConnection())

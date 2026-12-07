@@ -4,10 +4,12 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Media;
+using System.Windows.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using PropertyManagement.Client.Services;
 using PropertyManagement.Contract.Auth;
+using PropertyManagement.Contract.Common;
 using PropertyManagement.Contract.Enums;
 using PropertyManagement.Contract.Finance;
 
@@ -126,6 +128,9 @@ namespace PropertyManagement.Client.ViewModels
     /// <summary>缴费房产选项（PG-FIN-03 左表单，T4F-3-1）。</summary>
     public class PropertyPaymentOption
     {
+        /// <summary>v2.3.0：服务端稳定缴费对象键（payer:/name:/parking:/property:）。</summary>
+        public string PayerKey { get; set; }
+
         /// <summary>
         /// CHG-v1.1.0-13：收款登记改为**按业主聚合**（一个业主一行，右侧列出其全部欠费项目）。
         /// 该字段为主口径；为空表示账单找不到缴费人（无主对象），退化为按对象分组。
@@ -255,6 +260,14 @@ namespace PropertyManagement.Client.ViewModels
         /// <summary>CHG-v1.1.0-12：收款后的账单刷新不写状态栏（保留收款结果提示）。</summary>
         private bool _quietBillsReload;
         private readonly System.Collections.Generic.List<PropertyPaymentOption> _allProperties = new System.Collections.Generic.List<PropertyPaymentOption>();
+        private const int PickerPageSize = 20;
+        private readonly DispatcherTimer _propertySearchDebounce;
+        private int _propertyPage = 1;
+        private int _propertyTotal;
+        private int _propertySearchSeq;
+        private int _billPage = 1;
+        private int _billTotal;
+        private int _billLoadSeq;
 
         /// <summary>CHG-v1.2.0-31：「清理已结清记录」确认弹窗与待清理账单。</summary>
         private bool _isArchiveConfirmVisible;
@@ -278,6 +291,12 @@ namespace PropertyManagement.Client.ViewModels
         public PaymentEntryViewModel(IApiClient api) : base(api)
         {
             _payDate = DateTime.Today;
+            _propertySearchDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+            _propertySearchDebounce.Tick += async (s, e) =>
+            {
+                _propertySearchDebounce.Stop();
+                await LoadPropertyPageAsync(1);
+            };
             var session = SessionManager.Instance.Current;
             _receiptHandlerText = session == null ? "系统管理员" : session.DisplayName;
             ConfirmCommand = new RelayCommand(RequestConfirm);
@@ -293,6 +312,10 @@ namespace PropertyManagement.Client.ViewModels
                 _archiveBillIds = null;
             });
             ExportArrearDetailsCommand = new AsyncRelayCommand(ExportArrearDetailsAsync);
+            PropertyPrevPageCommand = new AsyncRelayCommand(() => LoadPropertyPageAsync(_propertyPage - 1), () => CanPropertyPrev);
+            PropertyNextPageCommand = new AsyncRelayCommand(() => LoadPropertyPageAsync(_propertyPage + 1), () => CanPropertyNext);
+            BillsPrevPageCommand = new AsyncRelayCommand(() => LoadCurrentBillPageAsync(_billPage - 1), () => CanBillsPrev);
+            BillsNextPageCommand = new AsyncRelayCommand(() => LoadCurrentBillPageAsync(_billPage + 1), () => CanBillsNext);
             _ = LoadAsync();
             _ = LoadDefaultHandlerAsync();
         }
@@ -330,10 +353,41 @@ namespace PropertyManagement.Client.ViewModels
             {
                 if (SetProperty(ref _propertySearchKeyword, value))
                 {
-                    ApplyPropertyFilter();
+                    _propertySearchDebounce.Stop();
+                    _propertySearchDebounce.Start();
                 }
             }
         }
+
+        public string PropertyPageText
+        {
+            get { return "共 " + _propertyTotal + " 条 · 第 " + _propertyPage + "/" + LastPropertyPage + " 页"; }
+        }
+
+        public int LastPropertyPage
+        {
+            get { return _propertyTotal <= 0 ? 1 : ((_propertyTotal + PickerPageSize - 1) / PickerPageSize); }
+        }
+
+        public bool CanPropertyPrev { get { return _propertyPage > 1; } }
+        public bool CanPropertyNext { get { return _propertyPage < LastPropertyPage; } }
+        public IAsyncRelayCommand PropertyPrevPageCommand { get; }
+        public IAsyncRelayCommand PropertyNextPageCommand { get; }
+
+        public string BillsPageText
+        {
+            get { return "共 " + _billTotal + " 张 · 第 " + _billPage + "/" + LastBillsPage + " 页"; }
+        }
+
+        public int LastBillsPage
+        {
+            get { return _billTotal <= 0 ? 1 : ((_billTotal + PickerPageSize - 1) / PickerPageSize); }
+        }
+
+        public bool CanBillsPrev { get { return _billPage > 1; } }
+        public bool CanBillsNext { get { return _billPage < LastBillsPage; } }
+        public IAsyncRelayCommand BillsPrevPageCommand { get; }
+        public IAsyncRelayCommand BillsNextPageCommand { get; }
 
         /// <summary>
         /// CHG-v1.4.0-09（欠费台账「收款」一键跳转）：预置缴费对象搜索关键字。
@@ -345,6 +399,8 @@ namespace PropertyManagement.Client.ViewModels
         {
             if (string.IsNullOrWhiteSpace(keyword)) { return; }
             PropertySearchKeyword = keyword.Trim();
+            _propertySearchDebounce.Stop();
+            _ = LoadPropertyPageAsync(1);
             OnPropertyChanged(nameof(PresetHintText));
         }
 
@@ -732,7 +788,7 @@ namespace PropertyManagement.Client.ViewModels
         {
             await RunAsync(async () =>
             {
-                await ReloadPropertiesAsync();
+                await LoadPropertyPageAsync(1);
                 if (Properties.Count == 0)
                 {
                     ReceivableTotalText = PaidTotalText = UnpaidTotalText = "¥0.00";
@@ -740,106 +796,115 @@ namespace PropertyManagement.Client.ViewModels
             }, "待缴账单已加载");
         }
 
-        /// <summary>重建待缴房产下拉（收款后同步欠费笔数/移除已结清房产，避免下拉框显示状态滞后）。</summary>
-        private async Task ReloadPropertiesAsync()
+        /// <summary>
+        /// v2.3.0：服务端检索并分页加载缴费对象。每页 20 条，不再一次拉取前 1000 条后在本地分组。
+        /// </summary>
+        private async Task LoadPropertyPageAsync(int pageIndex)
         {
-            _allProperties.Clear();
-            var page = await Api.QueryBillsAsync(new BillQueryRequest { ArrearsOnly = true, PageSize = 1000 });
-            // CHG-v1.1.0-13：按**缴费人（业主）**聚合 —— 一个业主一行，覆盖其名下房产、车位与业主直缴的全部欠费；
-            // 找不到缴费人的账单（无主对象）退化为按对象分组，避免漏账。
-            var groups = page.Items
-                // CHG-v1.1.0-18：自定义缴费对象账单（payer_name，无房产/车位/业主）同样纳入收款
-                .Where(x => x.Amount > x.PaidAmount && (x.PropertyId.HasValue || x.ParkingId.HasValue || x.OwnerId.HasValue ||
-                                                        !string.IsNullOrWhiteSpace(x.PayerName)))
-                .GroupBy(x => x.PayerOwnerId.HasValue
-                    ? "payer:" + x.PayerOwnerId.Value
-                    : (!string.IsNullOrWhiteSpace(x.PayerName) ? "name:" + x.PayerName.Trim()
-                        : (x.OwnerId.HasValue ? "owner:" + x.OwnerId.Value
-                            : (x.ParkingId.HasValue ? "parking:" + x.ParkingId.Value : "property:" + x.PropertyId.Value))));
-            foreach (var g in groups.OrderBy(g => g.First().OwnerName).ThenBy(g => g.Key))
+            int target = pageIndex < 1 ? 1 : pageIndex;
+            int seq = ++_propertySearchSeq;
+            try
             {
-                var first = g.First();
-                // 主房产：按楼栋/房号排序取第一套（用于下拉固定四段展示的「楼栋 · 房号」）
-                var primaryProperty = g.Where(x => x.PropertyId.HasValue)
-                    .OrderBy(x => x.BuildingNo).ThenBy(x => x.RoomNo).FirstOrDefault();
-                // CHG-v1.1.0-17：业主直缴账单（办卡费/清理费/维修费等）本身无房产行，
-                // 服务端已按业主主房产回填楼栋/房号，此处回落到该行，保证四段格式恒完整。
-                if (primaryProperty == null)
+                PageResult<BillPayerOptionDto> page = await Api.QueryBillPayerOptionsAsync(new BillPayerQueryRequest
                 {
-                    // CHG-v1.1.2-53：车位账单同样由服务端按缴费人名下主房产回填；
-                    // 排序口径与「主房产」一致（楼栋 → 房号），避免同一业主每次进页面显示不同的房产。
-                    primaryProperty = g.Where(x => !string.IsNullOrEmpty(x.BuildingNo) || !string.IsNullOrEmpty(x.RoomNo))
-                        .OrderBy(x => x.BuildingNo).ThenBy(x => x.RoomNo).FirstOrDefault();
-                }
-                // CHG-v1.1.2-53：无房产的缴费人（车主 / 未绑房产的业主）用名下车位编号兜底展示
-                var spaceBills = g.Where(x => !string.IsNullOrEmpty(x.SpaceNo)).ToList();
-                _allProperties.Add(new PropertyPaymentOption
-                {
-                    PayerOwnerId = first.PayerOwnerId,
-                    PayerName = string.IsNullOrWhiteSpace(first.PayerName) ? null : first.PayerName.Trim(),
-                    FallbackObjectKind = first.OwnerId.HasValue ? 2 : (first.ParkingId.HasValue ? 1 : 0),
-                    FallbackObjectId = first.OwnerId ?? first.ParkingId ?? first.PropertyId ?? 0,
-                    OwnerName = first.OwnerName ?? "",
-                    BuildingNo = primaryProperty == null ? null : primaryProperty.BuildingNo,
-                    RoomNo = primaryProperty == null ? null : primaryProperty.RoomNo,
-                    // CHG-v1.2.0-33：单元随主房产一并带出（业主-房产关系绑定的房产填了单元即有值）
-                    UnitNo = primaryProperty == null ? null : primaryProperty.UnitNo,
-                    SpaceNo = spaceBills.Count == 0 ? null : spaceBills[0].SpaceNo,
-                    SpaceCount = spaceBills.Select(x => x.SpaceNo).Distinct().Count(),
-                    DueCount = g.Count()
+                    PageIndex = target,
+                    PageSize = PickerPageSize,
+                    Keyword = string.IsNullOrWhiteSpace(PropertySearchKeyword) ? null : PropertySearchKeyword.Trim(),
+                    CandidateMode = BillCandidateMode.AllPublished,
+                    ArrearsOnly = true,
+                    ExcludeArchived = true
                 });
+                if (seq != _propertySearchSeq) { return; }
+
+                int last = page.Total <= 0 ? 1 : ((page.Total + PickerPageSize - 1) / PickerPageSize);
+                if (target > last)
+                {
+                    target = last;
+                    page = await Api.QueryBillPayerOptionsAsync(new BillPayerQueryRequest
+                    {
+                        PageIndex = target,
+                        PageSize = PickerPageSize,
+                        Keyword = string.IsNullOrWhiteSpace(PropertySearchKeyword) ? null : PropertySearchKeyword.Trim(),
+                        CandidateMode = BillCandidateMode.AllPublished,
+                        ArrearsOnly = true,
+                        ExcludeArchived = true
+                    });
+                    if (seq != _propertySearchSeq) { return; }
+                }
+
+                _propertyTotal = page.Total;
+                _propertyPage = target;
+                _allProperties.Clear();
+                foreach (BillPayerOptionDto dto in page.Items)
+                {
+                    _allProperties.Add(new PropertyPaymentOption
+                    {
+                        PayerKey = dto.PayerKey,
+                        PayerOwnerId = dto.PayerOwnerId,
+                        PayerName = string.IsNullOrWhiteSpace(dto.PayerName) ? null : dto.PayerName.Trim(),
+                        FallbackObjectKind = dto.ObjectKind,
+                        FallbackObjectId = dto.ObjectId,
+                        OwnerName = dto.OwnerName ?? "",
+                        BuildingNo = dto.BuildingNo,
+                        UnitNo = dto.UnitNo,
+                        RoomNo = dto.RoomNo,
+                        SpaceNo = dto.SpaceNo,
+                        SpaceCount = dto.SpaceCount,
+                        DueCount = dto.BillCount
+                    });
+                }
+
+                PropertyPaymentOption keep = _selectedProperty == null
+                    ? null
+                    : _allProperties.FirstOrDefault(x => IsSameOption(x, _selectedProperty));
+                Properties.Clear();
+                foreach (PropertyPaymentOption option in _allProperties) { Properties.Add(option); }
+                if (keep != null) { SelectedProperty = keep; }
+                else if (_selectedProperty == null && Properties.Count > 0) { SelectedProperty = Properties[0]; }
+                else if (target == 1 && string.IsNullOrWhiteSpace(PropertySearchKeyword) && _selectedProperty != null)
+                {
+                    SelectedProperty = Properties.FirstOrDefault();
+                    if (SelectedProperty == null)
+                    {
+                        Bills.Clear();
+                        ReceivableTotalText = PaidTotalText = UnpaidTotalText = "¥0.00";
+                    }
+                }
+                else if (Properties.Count == 0)
+                {
+                    SelectedProperty = null;
+                    Bills.Clear();
+                    ReceivableTotalText = PaidTotalText = UnpaidTotalText = "¥0.00";
+                }
+                RaisePropertyPageState();
             }
-            ApplyPropertyFilter();
+            catch (Exception ex)
+            {
+                if (seq == _propertySearchSeq)
+                {
+                    ErrorText = "缴费对象加载失败：" + ex.Message;
+                }
+            }
         }
 
-        private void ApplyPropertyFilter()
+        private void RaisePropertyPageState()
         {
-            string kw = (PropertySearchKeyword ?? string.Empty).Trim();
-            var source = _allProperties.AsEnumerable();
-            if (!string.IsNullOrEmpty(kw))
-            {
-                source = source.Where(x =>
-                    (x.OwnerName ?? string.Empty).Contains(kw) ||
-                    (x.BuildingNo ?? string.Empty).Contains(kw) ||
-                    // CHG-v1.2.0-33：按单元检索（如「1单元」），并支持直接检索下拉里看到的地址段
-                    // （如「1单元」「13U-3018/1单元/1301」——与用户所见文案一致）
-                    (x.UnitNo ?? string.Empty).Contains(kw) ||
-                    (x.AddressPathText ?? string.Empty).Contains(kw) ||
-                    (x.RoomNo ?? string.Empty).Contains(kw) ||
-                    // CHG-v1.1.2-53：无房产业主（车主）支持按车位编号检索
-                    (x.SpaceNo ?? string.Empty).Contains(kw));
-            }
-            var matches = source.OrderBy(x => x.OwnerName).ThenBy(x => x.BuildingNo).ThenBy(x => x.RoomNo).ToList();
-            PropertyPaymentOption keep = SelectedProperty != null && matches.Any(x => IsSameOption(x, SelectedProperty))
-                ? matches.First(x => IsSameOption(x, SelectedProperty))
-                : null;
-
-            Properties.Clear();
-            foreach (var p in matches)
-            {
-                Properties.Add(p);
-            }
-
-            if (keep != null)
-            {
-                SelectedProperty = keep;
-            }
-            else if (Properties.Count > 0)
-            {
-                SelectedProperty = Properties[0];
-            }
-            else
-            {
-                SelectedProperty = null;
-                Bills.Clear();
-                ReceivableTotalText = PaidTotalText = UnpaidTotalText = "¥0.00";
-            }
+            OnPropertyChanged(nameof(PropertyPageText));
+            OnPropertyChanged(nameof(LastPropertyPage));
+            OnPropertyChanged(nameof(CanPropertyPrev));
+            OnPropertyChanged(nameof(CanPropertyNext));
+            PropertyPrevPageCommand.NotifyCanExecuteChanged();
+            PropertyNextPageCommand.NotifyCanExecuteChanged();
         }
 
         /// <summary>判断两个下拉项是否指向同一缴费人（无缴费人时退化为同一兜底对象）。</summary>
         private static bool IsSameOption(PropertyPaymentOption a, PropertyPaymentOption b)
         {
             if (a == null || b == null) { return false; }
+            if (!string.IsNullOrWhiteSpace(a.PayerKey) || !string.IsNullOrWhiteSpace(b.PayerKey))
+            {
+                return string.Equals(a.PayerKey ?? string.Empty, b.PayerKey ?? string.Empty, StringComparison.Ordinal);
+            }
             // CHG-v1.1.0-18：自定义缴费对象按名称识别（与业主/对象口径互斥）
             if (!string.IsNullOrEmpty(a.PayerName) || !string.IsNullOrEmpty(b.PayerName))
             {
@@ -915,38 +980,130 @@ namespace PropertyManagement.Client.ViewModels
 
         private async Task LoadBillsCoreAsync(PropertyPaymentOption option)
         {
+            await LoadBillPageCoreAsync(option, 1);
+        }
+
+        /// <summary>切换应缴明细页码；请求令牌保证慢返回不会覆盖最后一次选择。</summary>
+        private async Task LoadCurrentBillPageAsync(int pageIndex)
+        {
+            PropertyPaymentOption option = SelectedProperty;
+            if (option == null) { return; }
+            await RunAsync(() => LoadBillPageCoreAsync(option, pageIndex), "账单已加载");
+        }
+
+        private async Task LoadBillPageCoreAsync(PropertyPaymentOption option, int pageIndex)
+        {
+            if (option == null) { return; }
+            int seq = ++_billLoadSeq;
+            int target = pageIndex < 1 ? 1 : pageIndex;
+            try
             {
-                Bills.Clear();
-                var page = await Api.QueryBillsAsync(new BillQueryRequest
+                PageResult<BillListItemDto> page = await Api.QueryBillsAsync(BuildBillQuery(option, target, PickerPageSize));
+                if (seq != _billLoadSeq || !ReferenceEquals(option, SelectedProperty) &&
+                    !IsSameOption(option, SelectedProperty))
                 {
-                    // CHG-v1.1.0-13：有缴费人 → 按业主取全部欠费（房 / 车位 / 直缴）；无缴费人 → 退化为按对象取
-                    PayerOwnerId = option.PayerOwnerId,
-                    // CHG-v1.1.0-18：自定义缴费对象 → 按名称取该对象的全部欠费
-                    PayerName = option.PayerName,
-                    OwnerId = !option.PayerOwnerId.HasValue && string.IsNullOrEmpty(option.PayerName) && option.FallbackObjectKind == 2 ? (int?)option.FallbackObjectId : null,
-                    PropertyId = !option.PayerOwnerId.HasValue && string.IsNullOrEmpty(option.PayerName) && option.FallbackObjectKind != 2 ? (int?)option.FallbackObjectId : null,
-                    PageSize = 200,
-                    // CHG-v1.2.0-31：应缴明细按「记录管理」口径取数 —— 已清理（归档）的已结清记录不再出现在列表；
-                    // 归档只写标记，账单与收款/退款/财报/流水/业主档案数据不变（其它模块不受影响）
-                    ExcludeArchived = true
-                });
-                // CHG-v1.1.0-12：只列可收款账单（草稿未发布不能收款），避免「全选后整批失败」
-                foreach (var dto in page.Items.Where(x => x.Status != BillStatus.Draft).OrderBy(x => x.DueAt).ThenBy(x => x.Id))
+                    return;
+                }
+
+                int last = page.Total <= 0 ? 1 : ((page.Total + PickerPageSize - 1) / PickerPageSize);
+                if (target > last)
+                {
+                    target = last;
+                    page = await Api.QueryBillsAsync(BuildBillQuery(option, target, PickerPageSize));
+                    if (seq != _billLoadSeq) { return; }
+                }
+
+                var pageRows = page.Items
+                    .Where(x => x.Status != BillStatus.Draft)
+                    .GroupBy(x => x.Id)
+                    .Select(g => g.First())
+                    .OrderBy(x => x.DueAt)
+                    .ThenBy(x => x.Id)
+                    .ToList();
+                var allRows = await LoadAllBillRowsForSummaryAsync(option, seq);
+                if (seq != _billLoadSeq) { return; }
+
+                _billTotal = page.Total;
+                _billPage = target;
+                foreach (PaymentBillRow row in Bills) { row.PropertyChanged -= OnBillRowChanged; }
+                Bills.Clear();
+                foreach (BillListItemDto dto in pageRows)
                 {
                     var row = new PaymentBillRow { Dto = dto };
                     row.PropertyChanged += OnBillRowChanged;
                     Bills.Add(row);
                 }
-                ReceivableTotalText = "¥" + Bills.Sum(x => x.Dto.Amount).ToString("N2");
-                PaidTotalText = "¥" + Bills.Sum(x => x.Dto.PaidAmount).ToString("N2");
-                UnpaidTotalText = "¥" + Bills.Sum(x => x.UnpaidAmount).ToString("N2");
+                ReceivableTotalText = "¥" + allRows.Sum(x => x.Amount).ToString("N2");
+                PaidTotalText = "¥" + allRows.Sum(x => x.PaidAmount).ToString("N2");
+                UnpaidTotalText = "¥" + allRows.Sum(x => x.Amount - x.PaidAmount).ToString("N2");
                 // CHG-v1.1.0-12：改由勾选驱动（单选/多选/全选统一收款），不再自动选中最早账单
                 SelectedBill = null;
                 ResetRoundingAmount();   // CHG-v1.5.0-04：重新加载应缴明细时抹零归零
                 PayAmount = 0m;
                 AmountWarnText = string.Empty;
                 NotifyBillSelectionChanged();
+                RaiseBillsPageState();
             }
+            catch (Exception ex)
+            {
+                if (seq == _billLoadSeq)
+                {
+                    ErrorText = "应缴明细加载失败：" + ex.Message;
+                }
+            }
+        }
+
+        private BillQueryRequest BuildBillQuery(PropertyPaymentOption option, int pageIndex, int pageSize)
+        {
+            return new BillQueryRequest
+            {
+                // CHG-v1.1.0-13：有缴费人 → 按业主取全部账单（房 / 车位 / 直缴）；无缴费人 → 退化为按对象取
+                PayerOwnerId = option.PayerOwnerId,
+                PayerName = option.PayerName,
+                OwnerId = !option.PayerOwnerId.HasValue && string.IsNullOrEmpty(option.PayerName) &&
+                          option.FallbackObjectKind == 2 ? (int?)option.FallbackObjectId : null,
+                PropertyId = !option.PayerOwnerId.HasValue && string.IsNullOrEmpty(option.PayerName) &&
+                             option.FallbackObjectKind != 2 ? (int?)option.FallbackObjectId : null,
+                CandidateMode = BillCandidateMode.AllPublished,
+                ExcludeArchived = true,
+                PageIndex = pageIndex,
+                PageSize = pageSize
+            };
+        }
+
+        /// <summary>
+        /// 汇总应收/已收/未收。只用于当前缴费对象的合计，不进页面集合；按 200 条分页读取全部结果，
+        /// 避免旧实现固定 200 条导致超量对象合计少算。
+        /// </summary>
+        private async Task<System.Collections.Generic.List<BillListItemDto>> LoadAllBillRowsForSummaryAsync(
+            PropertyPaymentOption option, int seq)
+        {
+            var rows = new System.Collections.Generic.Dictionary<int, BillListItemDto>();
+            int pageIndex = 1;
+            int total = 0;
+            do
+            {
+                PageResult<BillListItemDto> page = await Api.QueryBillsAsync(BuildBillQuery(option, pageIndex, 200));
+                if (seq != _billLoadSeq) { return new System.Collections.Generic.List<BillListItemDto>(); }
+                total = page.Total;
+                foreach (BillListItemDto dto in page.Items)
+                {
+                    if (dto != null && dto.Status != BillStatus.Draft) { rows[dto.Id] = dto; }
+                }
+                pageIndex++;
+            }
+            while ((pageIndex - 1) * 200 < total);
+            return rows.Values.OrderBy(x => x.DueAt).ThenBy(x => x.Id).ToList();
+        }
+
+        private void RaiseBillsPageState()
+        {
+            OnPropertyChanged(nameof(BillsPageText));
+            OnPropertyChanged(nameof(LastBillsPage));
+            OnPropertyChanged(nameof(CanBillsPrev));
+            OnPropertyChanged(nameof(CanBillsNext));
+            BillsPrevPageCommand.NotifyCanExecuteChanged();
+            BillsNextPageCommand.NotifyCanExecuteChanged();
         }
 
         private void OnBillRowChanged(object sender, System.ComponentModel.PropertyChangedEventArgs e)
@@ -1138,7 +1295,7 @@ namespace PropertyManagement.Client.ViewModels
                 }
 
                 _quietBillsReload = true;
-                try { await ReloadPropertiesAsync(); }
+                try { await LoadPropertyPageAsync(1); }
                 finally { _quietBillsReload = false; }
                 Remark = string.Empty;
                 // CHG-v1.1.0-20：先锁上下文再回写卡片（列表刷新的异步续体不会再覆盖）
@@ -1333,7 +1490,7 @@ namespace PropertyManagement.Client.ViewModels
 
                 // 列表与下拉欠费笔数同步刷新（刷新期不写状态栏，保证清理结果提示可见）
                 _quietBillsReload = true;
-                try { await ReloadPropertiesAsync(); }
+                try { await LoadPropertyPageAsync(1); }
                 finally { _quietBillsReload = false; }
 
                 RaiseDataChanged();   // 与收款同一口径：通知外层刷新顶部铃铛待办数

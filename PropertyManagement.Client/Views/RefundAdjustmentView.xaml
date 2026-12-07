@@ -437,8 +437,23 @@
                     </ItemsControl>
                 </ScrollViewer>
                 <Border Background="#FAF8F4" Padding="10,6">
-                    <TextBlock Text="{Binding CheckedBillsText}" FontSize="10"
-                               Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" />
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="{Binding BillsPageText}" FontSize="10"
+                                       VerticalAlignment="Center" Foreground="{StaticResource TextMutedBrush}" />
+                            <Button Grid.Column="1" Content="上一页" Height="22" Padding="7,0" FontSize="10"
+                                    Command="{Binding BillsPrevPageCommand}" Margin="0,0,5,0" />
+                            <Button Grid.Column="2" Content="下一页" Height="22" Padding="7,0" FontSize="10"
+                                    Command="{Binding BillsNextPageCommand}" />
+                        </Grid>
+                        <TextBlock Text="{Binding CheckedBillsText}" FontSize="10" Margin="0,4,0,0"
+                                   Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" />
+                    </StackPanel>
                 </Border>
             </StackPanel>
         </Border>
@@ -472,8 +487,23 @@
                     </ItemsControl>
                 </ScrollViewer>
                 <Border Background="#FAF8F4" Padding="10,6">
-                    <TextBlock Text="{Binding SelectedObjectText}" FontSize="10"
-                               Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" />
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="{Binding ObjectPageText}" FontSize="10"
+                                       VerticalAlignment="Center" Foreground="{StaticResource TextMutedBrush}" />
+                            <Button Grid.Column="1" Content="上一页" Height="22" Padding="7,0" FontSize="10"
+                                    Command="{Binding ObjectPrevPageCommand}" Margin="0,0,5,0" />
+                            <Button Grid.Column="2" Content="下一页" Height="22" Padding="7,0" FontSize="10"
+                                    Command="{Binding ObjectNextPageCommand}" />
+                        </Grid>
+                        <TextBlock Text="{Binding SelectedObjectText}" FontSize="10" Margin="0,4,0,0"
+                                   Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" />
+                    </StackPanel>
                 </Border>
             </StackPanel>
         </Border>

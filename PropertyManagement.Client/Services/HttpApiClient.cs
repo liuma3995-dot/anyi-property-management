@@ -303,6 +303,11 @@ namespace PropertyManagement.Client.Services
             return GetAsync<PageResult<BillListItemDto>>("billing/bills" + Query(request));
         }
 
+        public Task<PageResult<BillPayerOptionDto>> QueryBillPayerOptionsAsync(BillPayerQueryRequest request)
+        {
+            return GetAsync<PageResult<BillPayerOptionDto>>("billing/bill-payers" + Query(request));
+        }
+
         public Task<PageResult<ArrearDto>> QueryArrearsAsync(BillQueryRequest request)
         {
             return GetAsync<PageResult<ArrearDto>>("billing/bills/arrears" + Query(request));

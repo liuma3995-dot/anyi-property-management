@@ -214,6 +214,14 @@ namespace PropertyManagement.Server.Api
             return ApiResponse<PageResult<BillListItemDto>>.Ok(_billing.QueryBills(request));
         }
 
+        /// <summary>v2.3.0：收费候选缴费对象（服务端聚合检索 + 分页）。</summary>
+        [HttpGet]
+        [Route("bill-payers")]
+        public ApiResponse<PageResult<BillPayerOptionDto>> QueryBillPayerOptions([FromUri] BillPayerQueryRequest request)
+        {
+            return ApiResponse<PageResult<BillPayerOptionDto>>.Ok(_billing.QueryBillPayerOptions(request));
+        }
+
         [HttpGet]
         [Route("bills/arrears")]
         public ApiResponse<PageResult<ArrearDto>> QueryArrears([FromUri] BillQueryRequest request)

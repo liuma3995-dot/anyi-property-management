@@ -544,7 +544,9 @@ namespace PropertyManagement.Client.ViewModels
                     // CHG-v1.4.0-22：模块 key 修正为 "finance"（原误传中文模块名导致 NavigateToPage 找不到节点、跳转静默失效）
                     case "欠费台账":
                         return new ArrearViewModel(_api,
-                            keyword => NavigateToPageWithKeyword("finance", "收款登记", keyword));
+                            keyword => NavigateToPageWithKeyword("finance", "收款登记", keyword),
+                            _dashboardAmountsVisible,
+                            visible => _dashboardAmountsVisible = visible);
                     // CHG-v1.3.1-06：注入上次的统计口径（本次登录期间跨页面记住），并把变更回传记录
                     case "财务报表":
                         return new FinancialReportViewModel(_api, _financialReportPeriod,

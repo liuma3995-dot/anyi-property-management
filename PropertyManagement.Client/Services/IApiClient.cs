@@ -115,6 +115,8 @@ namespace PropertyManagement.Client.Services
 
         Task<List<BillFailureDto>> GetFailuresAsync(int batchId);
         Task<PageResult<BillListItemDto>> QueryBillsAsync(BillQueryRequest request);
+        /// <summary>v2.3.0：收费候选缴费对象（服务端聚合检索 + 分页）。</summary>
+        Task<PageResult<BillPayerOptionDto>> QueryBillPayerOptionsAsync(BillPayerQueryRequest request);
         Task<PageResult<ArrearDto>> QueryArrearsAsync(BillQueryRequest request);
         Task RecordRemindAsync(ArrearRemindRequest request);
         /// <summary>单张账单删除（口径同批次删除：下游记录同步不再显示）。欠费台账已改用「移出台账」。</summary>

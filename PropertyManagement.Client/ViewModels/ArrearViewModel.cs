@@ -23,13 +23,34 @@ namespace PropertyManagement.Client.ViewModels
     {
         public ArrearDismissDto Dto { get; set; }
 
+        private bool _areAmountsVisible;
+        public bool AreAmountsVisible
+        {
+            get { return _areAmountsVisible; }
+            set
+            {
+                if (_areAmountsVisible == value) { return; }
+                _areAmountsVisible = value;
+                PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(nameof(AmountText)));
+            }
+        }
+
+        public event System.ComponentModel.PropertyChangedEventHandler PropertyChanged;
+
         public string PropertyText { get { return string.IsNullOrEmpty(Dto.PropertyNo) ? "—" : Dto.PropertyNo; } }
 
         public string OwnerText { get { return string.IsNullOrEmpty(Dto.OwnerName) ? "—（空置）" : Dto.OwnerName; } }
 
         public string ChargeItemText { get { return string.IsNullOrEmpty(Dto.ChargeItemName) ? "—" : Dto.ChargeItemName; } }
 
-        public string AmountText { get { return "¥" + Dto.ArrearAmount.ToString("N2"); } }
+        public string AmountText
+        {
+            get
+            {
+                string text = "¥" + Dto.ArrearAmount.ToString("N2");
+                return AreAmountsVisible ? text : DashboardViewModel.MaskCurrencyAmounts(text);
+            }
+        }
 
         public string ReasonText { get { return string.IsNullOrEmpty(Dto.Reason) ? "—" : Dto.Reason; } }
 
@@ -42,6 +63,7 @@ namespace PropertyManagement.Client.ViewModels
     public class ArrearRow : ObservableObject, IFocusableRow
     {
         private bool _isChecked;
+        private bool _areAmountsVisible;
         public ArrearDto Dto { get; set; }
         /// <summary>批量选择标记。</summary>
         public bool IsChecked { get { return _isChecked; } set { SetProperty(ref _isChecked, value); } }
@@ -97,7 +119,23 @@ namespace PropertyManagement.Client.ViewModels
             }
         }
 
-        public string AmountText { get { return "¥" + Dto.ArrearAmount.ToString("N2"); } }
+        public bool AreAmountsVisible
+        {
+            get { return _areAmountsVisible; }
+            set
+            {
+                if (SetProperty(ref _areAmountsVisible, value)) { OnPropertyChanged(nameof(AmountText)); }
+            }
+        }
+
+        public string AmountText
+        {
+            get
+            {
+                string text = "¥" + Dto.ArrearAmount.ToString("N2");
+                return AreAmountsVisible ? text : DashboardViewModel.MaskCurrencyAmounts(text);
+            }
+        }
 
         public string EarliestDueText { get { return Dto.DueAt.ToString("yyyy-MM-dd"); } }
 
@@ -258,6 +296,8 @@ namespace PropertyManagement.Client.ViewModels
         private List<ArrearRow> _batchRows;
         private bool _isSelectAll;
         private bool _isDismissedVisible;
+        private bool _areAmountsVisible;
+        private readonly Action<bool> _amountVisibilityChanged;
         /// <summary>CHG-v1.4.1-13：待定位的欠费账单 id（仪表盘待办跳转进来时设置，定位完成后清零）。</summary>
         private int _pendingFocusBillId;
 
@@ -275,9 +315,13 @@ namespace PropertyManagement.Client.ViewModels
         /// </summary>
         private readonly Action<string> _openPaymentEntry;
 
-        public ArrearViewModel(IApiClient api, Action<string> openPaymentEntry = null) : base(api)
+        public ArrearViewModel(IApiClient api, Action<string> openPaymentEntry = null,
+            bool initialAmountsVisible = false, Action<bool> amountVisibilityChanged = null) : base(api)
         {
             _openPaymentEntry = openPaymentEntry;
+            _areAmountsVisible = initialAmountsVisible;
+            _amountVisibilityChanged = amountVisibilityChanged;
+            ToggleAmountVisibilityCommand = new RelayCommand(() => AreAmountsVisible = !AreAmountsVisible);
             // CHG-v1.4.0-20：行内只保留固定文字的「催缴」入口（渠道在弹窗里选），
             // 原先按渠道派生的 上门/法务/备注 三个入口已下线。
             RemindCommand = new RelayCommand<ArrearRow>(row => OpenRemind(row));
@@ -314,17 +358,68 @@ namespace PropertyManagement.Client.ViewModels
 
         public ObservableCollection<string> Buildings { get; } = new ObservableCollection<string> { "全部" };
 
-        public string TotalText { get { return _totalText; } private set { SetProperty(ref _totalText, value); } }
+        public string TotalText
+        {
+            get { return _areAmountsVisible ? _totalText : DashboardViewModel.MaskCurrencyAmounts(_totalText); }
+            private set
+            {
+                if (SetProperty(ref _totalText, value)) { OnPropertyChanged(nameof(TotalText)); }
+            }
+        }
 
         public string TotalSubText { get { return _totalSubText; } private set { SetProperty(ref _totalSubText, value); } }
 
-        public string Bucket1Text { get { return _bucket1Text; } private set { SetProperty(ref _bucket1Text, value); } }
+        public string Bucket1Text
+        {
+            get { return _areAmountsVisible ? _bucket1Text : DashboardViewModel.MaskCurrencyAmounts(_bucket1Text); }
+            private set
+            {
+                if (SetProperty(ref _bucket1Text, value)) { OnPropertyChanged(nameof(Bucket1Text)); }
+            }
+        }
 
-        public string Bucket2Text { get { return _bucket2Text; } private set { SetProperty(ref _bucket2Text, value); } }
+        public string Bucket2Text
+        {
+            get { return _areAmountsVisible ? _bucket2Text : DashboardViewModel.MaskCurrencyAmounts(_bucket2Text); }
+            private set
+            {
+                if (SetProperty(ref _bucket2Text, value)) { OnPropertyChanged(nameof(Bucket2Text)); }
+            }
+        }
 
-        public string Bucket3Text { get { return _bucket3Text; } private set { SetProperty(ref _bucket3Text, value); } }
+        public string Bucket3Text
+        {
+            get { return _areAmountsVisible ? _bucket3Text : DashboardViewModel.MaskCurrencyAmounts(_bucket3Text); }
+            private set
+            {
+                if (SetProperty(ref _bucket3Text, value)) { OnPropertyChanged(nameof(Bucket3Text)); }
+            }
+        }
 
         public string Bucket3SubText { get { return _bucket3SubText; } private set { SetProperty(ref _bucket3SubText, value); } }
+
+        public bool AreAmountsVisible
+        {
+            get { return _areAmountsVisible; }
+            set
+            {
+                if (!SetProperty(ref _areAmountsVisible, value)) { return; }
+                OnPropertyChanged(nameof(TotalText));
+                OnPropertyChanged(nameof(Bucket1Text));
+                OnPropertyChanged(nameof(Bucket2Text));
+                OnPropertyChanged(nameof(Bucket3Text));
+                OnPropertyChanged(nameof(RemindTargetText));
+                OnPropertyChanged(nameof(AmountVisibilityText));
+                OnPropertyChanged(nameof(AmountVisibilityTooltip));
+                foreach (ArrearRow row in Items) { row.AreAmountsVisible = value; }
+                foreach (ArrearDismissRow row in DismissedItems) { row.AreAmountsVisible = value; }
+                if (_amountVisibilityChanged != null) { _amountVisibilityChanged(value); }
+            }
+        }
+
+        public string AmountVisibilityText { get { return AreAmountsVisible ? "隐藏金额" : "显示金额"; } }
+        public string AmountVisibilityTooltip { get { return AreAmountsVisible ? "隐藏欠费台账金额" : "显示欠费台账金额"; } }
+        public IRelayCommand ToggleAmountVisibilityCommand { get; }
 
         public bool IsRemindVisible { get { return _isRemindVisible; } private set { SetProperty(ref _isRemindVisible, value); } }
 
@@ -365,6 +460,7 @@ namespace PropertyManagement.Client.ViewModels
             set
             {
                 if (!SetProperty(ref _selectedArrear, value)) { return; }
+                OnPropertyChanged(nameof(RemindTargetText));
                 // CHG-v1.4.1-14：用户改选其它行 → 清掉「刚定位」的浅黄底，
                 // 该行背景回到主题的选中色（#E7EBF0），不再残留定位标记。
                 // 注意：定位过程中（_pendingFocusBillId>0）不清，避免刚跳过来就丢掉高亮。
@@ -388,9 +484,10 @@ namespace PropertyManagement.Client.ViewModels
         {
             get
             {
-                return _selectedArrear == null
-                    ? string.Empty
-                    : _selectedArrear.PropertyNo + " · " + _selectedArrear.OwnerName + " · 欠费 ¥" + _selectedArrear.Dto.ArrearAmount.ToString("N2");
+                if (_selectedArrear == null) { return string.Empty; }
+                string amount = "¥" + _selectedArrear.Dto.ArrearAmount.ToString("N2");
+                if (!AreAmountsVisible) { amount = DashboardViewModel.MaskCurrencyAmounts(amount); }
+                return _selectedArrear.PropertyNo + " · " + _selectedArrear.OwnerName + " · 欠费 " + amount;
             }
         }
 
@@ -514,7 +611,7 @@ namespace PropertyManagement.Client.ViewModels
                 Items.Clear();
                 foreach (var dto in list.OrderBy(x => x.AgingDays))
                 {
-                    Items.Add(new ArrearRow { Dto = dto });
+                    Items.Add(new ArrearRow { Dto = dto, AreAmountsVisible = AreAmountsVisible });
                 }
                 _isSelectAll = false;
                 OnPropertyChanged(nameof(IsSelectAll));
@@ -817,7 +914,7 @@ namespace PropertyManagement.Client.ViewModels
                 DismissedItems.Clear();
                 foreach (ArrearDismissDto dto in items ?? new List<ArrearDismissDto>())
                 {
-                    DismissedItems.Add(new ArrearDismissRow { Dto = dto });
+                    DismissedItems.Add(new ArrearDismissRow { Dto = dto, AreAmountsVisible = AreAmountsVisible });
                 }
                 IsDismissedVisible = true;
             }, null);

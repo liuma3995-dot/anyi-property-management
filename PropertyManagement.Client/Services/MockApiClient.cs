@@ -888,7 +888,86 @@ namespace PropertyManagement.Client.Services
             {
                 list = list.Where(x => x.Amount > x.PaidAmount && (x.Status == BillStatus.Pending || x.Status == BillStatus.Partial || x.Status == BillStatus.Overdue));
             }
+            switch (request.CandidateMode)
+            {
+                case BillCandidateMode.Refundable:
+                    list = list.Where(x => x.Status != BillStatus.Draft && x.Status != BillStatus.Reversed && x.PaidAmount > 0m);
+                    break;
+                case BillCandidateMode.Reducible:
+                    list = list.Where(x => x.Status != BillStatus.Draft && x.Status != BillStatus.Reversed && x.Amount > x.PaidAmount);
+                    break;
+                case BillCandidateMode.AllPublished:
+                    list = list.Where(x => x.Status != BillStatus.Draft);
+                    break;
+            }
             return Page(list);
+        }
+
+        public Task<PageResult<BillPayerOptionDto>> QueryBillPayerOptionsAsync(BillPayerQueryRequest request)
+        {
+            request = request ?? new BillPayerQueryRequest();
+            IEnumerable<BillListItemDto> list = _bills;
+            if (request.ArrearsOnly)
+            {
+                list = list.Where(x => x.Amount > x.PaidAmount && (x.Status == BillStatus.Pending ||
+                    x.Status == BillStatus.Partial || x.Status == BillStatus.Overdue));
+            }
+            switch (request.CandidateMode)
+            {
+                case BillCandidateMode.Refundable:
+                    list = list.Where(x => x.Status != BillStatus.Draft && x.Status != BillStatus.Reversed && x.PaidAmount > 0m);
+                    break;
+                case BillCandidateMode.Reducible:
+                    list = list.Where(x => x.Status != BillStatus.Draft && x.Status != BillStatus.Reversed && x.Amount > x.PaidAmount);
+                    break;
+                default:
+                    list = list.Where(x => x.Status != BillStatus.Draft);
+                    break;
+            }
+            string keyword = (request.Keyword ?? string.Empty).Trim();
+            var options = list.GroupBy(x => x.PayerOwnerId.HasValue ? "payer:" + x.PayerOwnerId.Value :
+                    (!string.IsNullOrWhiteSpace(x.PayerName) ? "name:" + x.PayerName.Trim() :
+                    (!x.PropertyId.HasValue ? "parking:" + x.ParkingId : "property:" + x.PropertyId)))
+                .Select(g =>
+                {
+                    var first = g.First();
+                    return new BillPayerOptionDto
+                    {
+                        PayerKey = g.Key,
+                        PayerOwnerId = first.PayerOwnerId,
+                        PayerName = first.PayerName,
+                        OwnerName = first.OwnerName,
+                        ObjectKind = first.PayerOwnerId.HasValue ? 2 : (!string.IsNullOrWhiteSpace(first.PayerName) ? 3 :
+                            (first.ParkingId.HasValue ? 1 : 0)),
+                        ObjectId = first.PayerOwnerId ?? first.ParkingId ?? first.PropertyId ?? 0,
+                        BuildingNo = first.BuildingNo,
+                        UnitNo = first.UnitNo,
+                        RoomNo = first.RoomNo,
+                        SpaceNo = first.SpaceNo,
+                        SpaceCount = g.Select(x => x.SpaceNo).Where(x => !string.IsNullOrWhiteSpace(x)).Distinct().Count(),
+                        BillCount = g.Count(),
+                        UnreceivedAmount = g.Sum(x => x.Amount - x.PaidAmount)
+                    };
+                })
+                .Where(x => keyword.Length == 0 ||
+                    (x.OwnerName ?? string.Empty).IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (x.PayerName ?? string.Empty).IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (x.BuildingNo ?? string.Empty).IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (x.UnitNo ?? string.Empty).IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (x.RoomNo ?? string.Empty).IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (x.SpaceNo ?? string.Empty).IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0)
+                .OrderBy(x => string.IsNullOrWhiteSpace(x.OwnerName) ? x.PayerName : x.OwnerName)
+                .ThenBy(x => x.PayerKey)
+                .ToList();
+            int pageIndex = request.PageIndex <= 0 ? 1 : request.PageIndex;
+            int pageSize = request.PageSize <= 0 ? 20 : request.PageSize;
+            return Task.FromResult(new PageResult<BillPayerOptionDto>
+            {
+                PageIndex = pageIndex,
+                PageSize = pageSize,
+                Total = options.Count,
+                Items = options.Skip((pageIndex - 1) * pageSize).Take(pageSize).ToList()
+            });
         }
 
         public Task<PageResult<ArrearDto>> QueryArrearsAsync(BillQueryRequest request)
