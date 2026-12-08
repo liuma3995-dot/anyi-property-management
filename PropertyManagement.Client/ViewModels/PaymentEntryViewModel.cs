@@ -257,8 +257,11 @@ namespace PropertyManagement.Client.ViewModels
         private string _handlerName = string.Empty;
         /// <summary>收据卡片「收款流水号」（统一收款时显示）。</summary>
         private string _batchNoText = string.Empty;
-        /// <summary>CHG-v1.1.0-12：收款后的账单刷新不写状态栏（保留收款结果提示）。</summary>
-        private bool _quietBillsReload;
+        /// <summary>
+        /// CHG-v2.3.1-01：收款后的刷新由协调器显式 await，程序化切换缴费对象时
+        /// 暂时关闭 setter 的 fire-and-forget 加载，避免对象列表已更新而应缴明细仍旧。
+        /// </summary>
+        private bool _suppressPropertyAutoLoad;
         private readonly System.Collections.Generic.List<PropertyPaymentOption> _allProperties = new System.Collections.Generic.List<PropertyPaymentOption>();
         private const int PickerPageSize = 20;
         private readonly DispatcherTimer _propertySearchDebounce;
@@ -516,7 +519,11 @@ namespace PropertyManagement.Client.ViewModels
                 if (SetProperty(ref _selectedProperty, value))
                 {
                     OnPropertyChanged(nameof(BillsTitleText));
-                    _ = LoadPropertyBillsAsync(value);
+                    // v2.3.1：收款后刷新需要显式等待应缴明细替换完成，不能由 setter 脱离命令链后台运行。
+                    if (!_suppressPropertyAutoLoad)
+                    {
+                        _ = LoadPropertyBillsAsync(value, false);
+                    }
                 }
             }
         }
@@ -797,9 +804,15 @@ namespace PropertyManagement.Client.ViewModels
         }
 
         /// <summary>
-        /// v2.3.0：服务端检索并分页加载缴费对象。每页 20 条，不再一次拉取前 1000 条后在本地分组。
+        /// v2.3.0：服务端检索并分页加载缴费对象，每页 20 条。
+        /// v2.3.1：重载缴费对象候选。
+        /// awaitSelectedBills=true 时，选中对象后的应缴明细也必须在本次调用返回前完成替换，
+        /// 用于收款/清理等写操作后的同页收敛；普通搜索与翻页仍按交互式异步加载。
         /// </summary>
-        private async Task LoadPropertyPageAsync(int pageIndex)
+        private async Task LoadPropertyPageAsync(
+            int pageIndex,
+            bool awaitSelectedBills = false,
+            bool suppressSelectedBillsStatus = false)
         {
             int target = pageIndex < 1 ? 1 : pageIndex;
             int seq = ++_propertySearchSeq;
@@ -854,29 +867,24 @@ namespace PropertyManagement.Client.ViewModels
                     });
                 }
 
-                PropertyPaymentOption keep = _selectedProperty == null
+                PropertyPaymentOption selected = _selectedProperty == null
                     ? null
                     : _allProperties.FirstOrDefault(x => IsSameOption(x, _selectedProperty));
                 Properties.Clear();
                 foreach (PropertyPaymentOption option in _allProperties) { Properties.Add(option); }
-                if (keep != null) { SelectedProperty = keep; }
-                else if (_selectedProperty == null && Properties.Count > 0) { SelectedProperty = Properties[0]; }
-                else if (target == 1 && string.IsNullOrWhiteSpace(PropertySearchKeyword) && _selectedProperty != null)
-                {
-                    SelectedProperty = Properties.FirstOrDefault();
-                    if (SelectedProperty == null)
-                    {
-                        Bills.Clear();
-                        ReceivableTotalText = PaidTotalText = UnpaidTotalText = "¥0.00";
-                    }
-                }
-                else if (Properties.Count == 0)
-                {
-                    SelectedProperty = null;
-                    Bills.Clear();
-                    ReceivableTotalText = PaidTotalText = UnpaidTotalText = "¥0.00";
-                }
                 RaisePropertyPageState();
+
+                // 原对象仍有欠费则保留；否则切到当前候选首项；没有候选则进入空态。
+                if (selected == null && Properties.Count > 0) { selected = Properties[0]; }
+                if (awaitSelectedBills)
+                {
+                    await SelectPropertyForRefreshAsync(selected, suppressSelectedBillsStatus);
+                }
+                else
+                {
+                    SelectedProperty = selected;
+                    if (selected == null) { ClearBillSnapshot(); }
+                }
             }
             catch (Exception ex)
             {
@@ -966,16 +974,61 @@ namespace PropertyManagement.Client.ViewModels
             return _selectedProperty != null && !string.IsNullOrWhiteSpace(_selectedProperty.PayerName);
         }
 
-        private async Task LoadPropertyBillsAsync(PropertyPaymentOption option)
+        private async Task LoadPropertyBillsAsync(PropertyPaymentOption option, bool suppressSuccessMessage)
         {
             if (option == null) { return; }
-            // CHG-v1.1.0-12：收款成功后的刷新不覆盖「收款结果」提示（否则入账提示被「账单已加载」冲掉）
-            if (_quietBillsReload)
+            // CHG-v2.3.1-01：写操作后的刷新不覆盖「收款结果」提示。
+            if (suppressSuccessMessage)
             {
                 await LoadBillsCoreAsync(option);
                 return;
             }
             await RunAsync(() => LoadBillsCoreAsync(option), "账单已加载");
+        }
+
+        /// <summary>
+        /// CHG-v2.3.1-01：程序化切换对象并显式等待明细刷新。
+        /// 先清空旧快照，再查询新对象；任何旧账单都不得在收款成功后继续可见。
+        /// </summary>
+        private async Task SelectPropertyForRefreshAsync(PropertyPaymentOption option, bool suppressSuccessMessage)
+        {
+            ClearBillSnapshot();
+            _suppressPropertyAutoLoad = true;
+            try
+            {
+                SelectedProperty = option;
+            }
+            finally
+            {
+                _suppressPropertyAutoLoad = false;
+            }
+
+            if (option == null) { return; }
+            if (suppressSuccessMessage)
+            {
+                await LoadBillsCoreAsync(option);
+            }
+            else
+            {
+                await RunAsync(() => LoadBillsCoreAsync(option), "账单已加载");
+            }
+        }
+
+        /// <summary>CHG-v2.3.1-01：原子清空应缴明细相关页面状态。</summary>
+        private void ClearBillSnapshot()
+        {
+            ++_billLoadSeq;   // 让正在返回的旧明细请求失效
+            foreach (PaymentBillRow row in Bills) { row.PropertyChanged -= OnBillRowChanged; }
+            Bills.Clear();
+            _billTotal = 0;
+            _billPage = 1;
+            ReceivableTotalText = PaidTotalText = UnpaidTotalText = "¥0.00";
+            SelectedBill = null;
+            ResetRoundingAmount();
+            PayAmount = 0m;
+            AmountWarnText = string.Empty;
+            NotifyBillSelectionChanged();
+            RaiseBillsPageState();
         }
 
         private async Task LoadBillsCoreAsync(PropertyPaymentOption option)
@@ -1294,11 +1347,8 @@ namespace PropertyManagement.Client.ViewModels
                     });
                 }
 
-                _quietBillsReload = true;
-                try { await LoadPropertyPageAsync(1); }
-                finally { _quietBillsReload = false; }
-                Remark = string.Empty;
-                // CHG-v1.1.0-20：先锁上下文再回写卡片（列表刷新的异步续体不会再覆盖）
+                // CHG-v1.1.0-20 / v2.3.1：先锁定本次收款上下文，再执行同页刷新；
+                // 刷新期间清空明细也不能覆盖缴款人、项目、金额与流水号。
                 _lastPaidPayeeName = paidPayeeName;
                 _lastPaidCustomPayer = paidCustomPayer;
                 _lastPaidItems = paidItems;
@@ -1306,6 +1356,10 @@ namespace PropertyManagement.Client.ViewModels
                     ? (batchResult == null ? string.Empty : (batchResult.BatchNo ?? string.Empty))
                     : (payment == null ? string.Empty : (payment.BatchNo ?? string.Empty));
                 _receiptPreviewLocked = true;
+
+                // v2.3.1：对象候选和应缴明细必须在确认收款命令结束前一起刷新完成。
+                await LoadPropertyPageAsync(1, true, true);
+                Remark = string.Empty;
                 OnPropertyChanged(nameof(CanExportTemplate));
                 if (batchMode && batchResult != null)
                 {
@@ -1488,10 +1542,8 @@ namespace PropertyManagement.Client.ViewModels
                 result = await Api.ArchiveSettledBillsAsync(
                     new SettledBillArchiveRequest { BillIds = ids });
 
-                // 列表与下拉欠费笔数同步刷新（刷新期不写状态栏，保证清理结果提示可见）
-                _quietBillsReload = true;
-                try { await LoadPropertyPageAsync(1); }
-                finally { _quietBillsReload = false; }
+                // v2.3.1：对象候选和应缴明细同步刷新，并等待明细替换完成。
+                await LoadPropertyPageAsync(1, true, true);
 
                 RaiseDataChanged();   // 与收款同一口径：通知外层刷新顶部铃铛待办数
             }, null);
